@@ -1,0 +1,60 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./tests/run.sh
+      - run: shellcheck -S error site-manager.sh install.sh build.sh tests/run.sh
+
+  # Real installs on clean systems: logged in as root, no sudo, no systemd.
+  setup:
+    needs: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:22.04", db: mysql }
+          - { image: "ubuntu:24.04", db: mysql }
+          - { image: "ubuntu:24.04", db: mariadb }
+          - { image: "debian:12", db: mariadb }
+          - { image: "debian:13", db: mariadb }
+    name: setup (${{ matrix.image }}, ${{ matrix.db }})
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up the server
+        run: bash site-manager.sh setup --yes --env server --php 8.4 --db ${{ matrix.db }} --node 24 --no-firewall
+      - name: Use it
+        run: bash tests/smoke.sh
+      - name: Log
+        if: failure()
+        run: tail -n 300 /var/log/site-manager/site-manager.log
+
+  # A full virtual machine with systemd and a firewall, like a VPS.
+  setup-vm:
+    needs: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Remove the software GitHub preinstalls
+        run: |
+          sudo apt-get purge -y 'mysql*' 'php*' 'nginx*' 'apache2*' 'nodejs*' > /dev/null
+          sudo rm -rf /var/lib/mysql /etc/mysql /etc/php /etc/nginx
+          for tool in node npm npx composer php; do
+            while path=$(command -v "$tool"); do sudo rm -f "$path"; hash -r; done
+          done
+      - name: Set up the server
+        run: sudo bash site-manager.sh setup --yes --env server --php 8.4 --db mariadb --node 24 --firewall
+      - name: Use it
+        run: sudo bash tests/smoke.sh
+      - name: Log
+        if: failure()
+        run: sudo tail -n 300 /var/log/site-manager/site-manager.log

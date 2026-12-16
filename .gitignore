@@ -38,7 +38,6 @@ Thumbs.db
 
 # Test directories
 test/
-tests/
 testing/
 
 # Build artifacts

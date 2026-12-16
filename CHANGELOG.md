@@ -5,7 +5,37 @@ All notable changes to Site Manager will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased] - 4.0.0
+
+Rewritten from the ground up for both VPS/cloud servers and local Linux computers.
+
+### Added
+- `remote`: set up and manage a server over SSH from your own computer
+- `deploy`, with a return to the previous code on failure
+- `doctor`: checks the server and every site
+- `worker`: Laravel queue worker and scheduler
+- A PHP version for each site, and a database for each site
+- Local certificates signed by one authority, so browsers can trust them
+- `--yes`, `--dry-run` and options for running `setup` without questions
+- `server` and `local` modes
+
+### Changed
+- `setup` asks everything first, logs everything, and carries on when one part fails
+- Nginx files are generated from a record of each site, and undone if Nginx rejects them
+- Code lives in `src/` and is built into `site-manager.sh`
+
+### Fixed
+- The installer refused to run as root, the normal login on a new VPS
+- MySQL 8 could not start because of a setting written during setup
+- Restore did not restore the database, and stopped early for Laravel projects
+- Failed database dumps were reported as successful backups
+- `resources/views/vendor` and `public/vendor` were missing from backups and moved projects
+- Deleting `app.test` also removed `myapp.test` from `/etc/hosts`
+- A blank project path could apply to all of `/var/www`
+- Turning on the firewall could block SSH on a custom port
+- The installed program could be edited by the user who installed it
+- `.env` files were readable by every user
+
 
 ## [3.0.0] - 2025-09-19
 

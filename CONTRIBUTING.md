@@ -1,142 +1,31 @@
-# Contributing to Site Manager
+# Contributing
 
-Thank you for considering contributing to Site Manager! We welcome contributions from the community.
+The program is written in `src/` and joined into one file, `site-manager.sh`, by `./build.sh`.
+Change `src/`, run the build, and commit both. Never edit `site-manager.sh` directly.
 
-## How to Contribute
+| File | Contents |
+|---|---|
+| `00-core.sh` | Output, prompts, running commands, key=value files |
+| `10-system.sh` | Environment, users, services, packages, swap, firewall |
+| `20-stack.sh` | Nginx, PHP, database, Node.js and Composer installers; `setup` |
+| `30-sites.sh` | Site records, Nginx files, hosts, databases, permissions |
+| `40-ssl.sh` | Certificates |
+| `50-commands.sh` | `new`, `delete`, `deploy`, `worker` and similar |
+| `60-backup.sh` | `backup` and `restore` |
+| `70-doctor.sh` | `doctor` |
+| `80-remote.sh` | `remote` and `self-update` |
+| `90-main.sh` | Help, menu, command dispatch |
 
-### Reporting Issues
-- Check existing issues before creating a new one
-- Use the issue templates when available
-- Provide clear reproduction steps
-- Include system information (OS, PHP version, etc.)
+## Rules
 
-### Feature Requests
-- Describe the feature and its benefits
-- Explain the use case
-- Consider backward compatibility
+- Change the system only through `run`, `write_file` or `task`, so `--dry-run` stays truthful.
+- Check results yourself (`|| return 1`); the program does not use `set -e`.
+- Never hide an installer's error output. `task` logs it and shows it on failure.
+- Nothing is deleted or overwritten without asking, and `--yes` must not widen what is deleted.
+- Keep secrets out of command arguments, where other users can see them.
+- Stay compatible with bash 3.2, because `remote` also runs on macOS.
 
-### Code Contributions
+## Release
 
-#### Prerequisites
-- Basic knowledge of Bash scripting
-- Understanding of web server configuration (Nginx, PHP, SSL)
-- Familiarity with Linux system administration
-
-#### Development Setup
-1. Fork the repository
-2. Clone your fork:
-   ```bash
-   git clone https://github.com/YOUR_USERNAME/site-manager.git
-   cd site-manager
-   ```
-3. Test the script:
-   ```bash
-   chmod +x site-manager.sh
-   sudo ./site-manager.sh check
-   ```
-
-#### Making Changes
-1. Create a feature branch:
-   ```bash
-   git checkout -b feature/your-feature-name
-   ```
-2. Make your changes
-3. Test thoroughly on a clean system if possible
-4. Follow the coding standards below
-
-#### Testing
-- Test all modified functionality
-- Verify the script works on Ubuntu/Debian systems
-- Test both successful and error scenarios
-- Ensure no existing functionality is broken
-- Test the enhanced installer if making installation changes
-
-#### Coding Standards
-- Use 4 spaces for indentation
-- Include comments for complex logic
-- Use meaningful variable names
-- Follow existing code style and patterns
-- Add error handling for new features
-- Maintain the professional output formatting introduced in v3.0.0
-
-#### Submitting Changes
-1. Commit your changes:
-   ```bash
-   git add .
-   git commit -m "Add: description of your changes"
-   ```
-2. Push to your fork:
-   ```bash
-   git push origin feature/your-feature-name
-   ```
-3. Create a Pull Request with:
-   - Clear description of changes
-   - Reference to any related issues
-   - Screenshots if UI changes are involved
-
-## Development Guidelines
-
-### Code Structure
-- Keep functions focused and single-purpose
-- Use consistent error handling patterns
-- Maintain backward compatibility when possible
-- Document any breaking changes
-- Follow the enhanced user experience patterns from v3.0.0
-
-### Testing Areas
-- SSL certificate management
-- Project creation and configuration
-- Permission management
-- Backup and restore functionality
-- Error handling and edge cases
-- Enhanced installer functionality (v3.0.0+)
-
-### Security Considerations
-- Validate all user inputs
-- Use proper file permissions
-- Avoid hardcoded credentials
-- Follow security best practices for SSL/TLS
-- Review the Security Policy for v3.0.0 requirements
-
-### Documentation Standards (v3.0.0+)
-- Update relevant documentation files
-- Maintain consistency with professional formatting
-- Include examples and use cases
-- Update CHANGELOG.md for all changes
-- Follow the established documentation patterns
-
-## Release Process
-1. Update version numbers across all files
-2. Update CHANGELOG.md with detailed release notes
-3. Test on multiple systems
-4. Create GitHub release with proper versioning
-5. Update installation documentation
-6. Verify enhanced installer compatibility
-
-## v3.0.0 Contribution Guidelines
-
-### Enhanced Installer
-When contributing to the enhanced installer:
-- Maintain the professional progress indicators
-- Ensure download tracking compatibility
-- Test dependency management
-- Verify file verification processes
-
-### Documentation Updates
-- Follow the professional documentation standards
-- Maintain consistency across all markdown files
-- Update version references appropriately
-- Include comprehensive examples
-
-### GitHub Integration
-- Use proper issue and PR templates
-- Follow the established labeling system
-- Maintain professional commit message standards
-
-## Questions?
-- Open a discussion on GitHub
-- Check existing documentation
-- Review similar issues or PRs
-- Reference the v3.0.0 documentation standards
-
-Thank you for contributing to Site Manager! 🚀
+1. Set `VERSION` in `src/00-core.sh`, update `CHANGELOG.md` and run `./build.sh`.
+2. Create the GitHub release and attach `site-manager.sh`. The installer and `self-update` download that file.

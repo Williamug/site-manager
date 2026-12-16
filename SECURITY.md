@@ -6,10 +6,8 @@ We actively support the following versions of Site Manager:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 3.0.x   | :white_check_mark: |
-| 2.1.x   | :white_check_mark: |
-| 2.0.x   | :x:                |
-| < 2.0   | :x:                |
+| 4.x     | :white_check_mark: |
+| < 4.0   | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -91,14 +89,13 @@ Site Manager makes network requests to:
 
 **Mitigation**: Use on trusted networks and verify SSL certificates.
 
-### Enhanced Installer Security (v3.0.0)
-The new enhanced installer includes additional security measures:
-- **File verification**: Post-download integrity checks
-- **Dependency validation**: Secure installation of required packages
-- **Error handling**: Prevents incomplete installations that could compromise security
-- **Source verification**: Downloads only from official GitHub Releases
+### Installer
+The installer downloads over HTTPS from GitHub Releases, checks that the file is a complete script,
+and installs it owned by root. It does not verify a signature.
 
-**Security Note**: The installer downloads from both raw.githubusercontent.com (installer script) and GitHub Releases (main application), both secured with HTTPS and GitHub's security infrastructure.
+### Local certificate authority
+Local HTTPS uses a private authority in `/etc/ssl/site-manager/`. A computer that trusts it accepts any
+certificate signed by `ca.key`, so never copy that file to another machine.
 
 ## Security Updates
 
