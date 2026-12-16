@@ -30,7 +30,8 @@ jobs:
           - { image: "debian:13", db: mariadb }
     name: setup (${{ matrix.image }}, ${{ matrix.db }})
     container:
-      image: ${{ matrix.image }}
+      # The official images, from a mirror that needs no Docker Hub login
+      image: public.ecr.aws/docker/library/${{ matrix.image }}
       options: --init   # clears finished processes, which the MySQL installer waits for
     steps:
       - uses: actions/checkout@v4
