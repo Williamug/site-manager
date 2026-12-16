@@ -72,7 +72,21 @@ apt_get() {
         -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef \
         -o Dpkg::Options::=--force-confold "$@"
 }
-apt_install() { apt_get install -y --no-install-recommends "$@"; }
+# Download first. Mirrors briefly lose packages while they update (404), which
+# a fresh package list fixes; install errors are not repeated.
+apt_install() {
+    local try
+    if [ "$DRY" = false ]; then
+        for try in 1 2 3; do
+            apt_get install -y --no-install-recommends --download-only "$@" && break
+            [ "$try" -lt 3 ] || return 1
+            echo "Download failed; refreshing package lists and trying again"
+            sleep $((try * 15))
+            apt_update
+        done
+    fi
+    apt_get install -y --no-install-recommends "$@"
+}
 apt_update() {
     local try
     for try in 1 2 3; do

@@ -201,6 +201,20 @@ db_cleanup() {
     cat "$T/calls"; grep -qF 'apt remove -y ^mysql-server.*' "$T/calls" && no grep -qE 'purge|/var/lib/mysql' "$T/calls"
 }
 t "a failed database is removed so apt keeps working, data untouched" db_cleanup
+apt_retry() {
+    fresh; sleep() { :; }
+    apt_get() { echo "apt $*" >> "$T/calls"; case "$*" in *--download-only*) [ "$(grep -c download-only "$T/calls")" -ge 2 ] ;; esac; }
+    apt_install rsync && cat "$T/calls" && [ "$(grep -c 'apt update' "$T/calls")" = 1 ] && [ "$(tail -n 1 "$T/calls")" = "apt install -y --no-install-recommends rsync" ]
+}
+t "a failed download is retried with fresh package lists" apt_retry
+no_base() {
+    fresh; YES=true; start_log setup
+    finish_interrupted_installs() { :; }; base_packages() { return 1; }; install_nginx() { echo reached >> "$T/calls"; }
+    have() { [ "$1" = apt-get ]; }; run() { :; }
+    ( cmd_setup --env server --php 8.4 --db none --node none --no-firewall --user "$(id -un)" ) && return 1
+    no grep -q reached "$T/calls"
+}
+t "setup stops early when the base tools cannot be installed" no_base
 no_meminfo() { [ -e /proc/meminfo ] || [ "$(mem_mb)/$(swap_mb)" = 0/0 ]; }
 t "missing memory information is handled" no_meminfo
 dry() { local before; fresh; before=$(cd "$T" && find www nginx etc state | sort); DRY=true; cmd_new z.test --empty --ssl --db; [ "$before" = "$(cd "$T" && find www nginx etc state | sort)" ]; }

@@ -273,7 +273,21 @@ apt_get() {
         -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef \
         -o Dpkg::Options::=--force-confold "$@"
 }
-apt_install() { apt_get install -y --no-install-recommends "$@"; }
+# Download first. Mirrors briefly lose packages while they update (404), which
+# a fresh package list fixes; install errors are not repeated.
+apt_install() {
+    local try
+    if [ "$DRY" = false ]; then
+        for try in 1 2 3; do
+            apt_get install -y --no-install-recommends --download-only "$@" && break
+            [ "$try" -lt 3 ] || return 1
+            echo "Download failed; refreshing package lists and trying again"
+            sleep $((try * 15))
+            apt_update
+        done
+    fi
+    apt_get install -y --no-install-recommends "$@"
+}
 apt_update() {
     local try
     for try in 1 2 3; do
@@ -542,7 +556,9 @@ cmd_setup() {
     run rm -f /etc/mysql/conf.d/low-memory.cnf
     task "Finish any interrupted package installs" finish_interrupted_installs || warn "Continuing anyway"
     task "Refresh package lists" apt_update || warn "Some package sources failed; continuing with the rest"
-    step "Install base tools" base_packages
+    if ! task "Install base tools" base_packages && ! { have curl && have openssl; }; then
+        die "Nothing else can be installed without these. This is often temporary: run setup again in a few minutes"
+    fi
     task "Add PHP repository" add_php_repo || warn "Using the distribution's own PHP version"
 
     # --- every question, up front ---

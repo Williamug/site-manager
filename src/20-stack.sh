@@ -212,7 +212,9 @@ cmd_setup() {
     run rm -f /etc/mysql/conf.d/low-memory.cnf
     task "Finish any interrupted package installs" finish_interrupted_installs || warn "Continuing anyway"
     task "Refresh package lists" apt_update || warn "Some package sources failed; continuing with the rest"
-    step "Install base tools" base_packages
+    if ! task "Install base tools" base_packages && ! { have curl && have openssl; }; then
+        die "Nothing else can be installed without these. This is often temporary: run setup again in a few minutes"
+    fi
     task "Add PHP repository" add_php_repo || warn "Using the distribution's own PHP version"
 
     # --- every question, up front ---
