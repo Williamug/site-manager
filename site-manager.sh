@@ -427,6 +427,9 @@ install_database() {
         fi
     fi
     svc start "$([ "$kind" = mysql ] && echo mysql || echo mariadb)" || return 1
+    # systemd opens this folder to everyone; without it (some WSL setups and
+    # containers) MySQL leaves it private and sites cannot reach the socket.
+    if ! has_systemd && [ -d /run/mysqld ]; then run chmod 755 /run/mysqld || return 1; fi
     [ "$DRY" = true ] && return 0
     for i in $(seq 1 30); do "$(db_tool admin)" ping >/dev/null 2>&1 && return 0; sleep 2; done
     echo "The database did not answer within 60 seconds"
