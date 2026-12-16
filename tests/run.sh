@@ -28,6 +28,7 @@ db_connect() { return 0; }
 db_sql() { printf '%s\n' "$1" >> "$T/sql"; }
 dump_database() { echo "-- dump of $1" > "$2"; }
 import_database() { echo "import $1 $(cat "$2")" >> "$T/calls"; }
+wait_until_live() { :; }
 composer_install() { :; }
 artisan() { :; }
 curl() { return 1; }
@@ -193,6 +194,13 @@ setup_db() { setup_with install_database && grep -q install_node "$T/calls" && g
 t "a failed database does not stop setup, and is reported" setup_db
 setup_php() { setup_with install_php && grep -q '✗ PHP 8.4$' "$T/setup" && [ -z "$(conf php_version)" ]; }
 t "a PHP version that failed is not made the default" setup_php
+db_cleanup() {
+    fresh; sleep() { :; }; finish_interrupted_installs() { :; }; write_file() { cat > /dev/null; }
+    apt_get() { echo "apt $*" >> "$T/calls"; [ "$1" = remove ]; }; run() { echo "run $*" >> "$T/calls"; }
+    install_database mysql && return 1
+    cat "$T/calls"; grep -qF 'apt remove -y ^mysql-server.*' "$T/calls" && no grep -qE 'purge|/var/lib/mysql' "$T/calls"
+}
+t "a failed database is removed so apt keeps working, data untouched" db_cleanup
 no_meminfo() { [ -e /proc/meminfo ] || [ "$(mem_mb)/$(swap_mb)" = 0/0 ]; }
 t "missing memory information is handled" no_meminfo
 dry() { local before; fresh; before=$(cd "$T" && find www nginx etc state | sort); DRY=true; cmd_new z.test --empty --ssl --db; [ "$before" = "$(cd "$T" && find www nginx etc state | sort)" ]; }

@@ -87,7 +87,14 @@ install_database() {
         echo "Retrying after finishing interrupted package configuration"
         sleep 5
         finish_interrupted_installs
-        apt_install "$package" || return 1
+        if ! apt_install "$package"; then
+            tail -n 20 /var/log/mysql/error.log 2>/dev/null
+            # A half-installed package makes every later apt install fail.
+            # "remove" (not purge) leaves the data in /var/lib/mysql alone.
+            echo "Removing the half-installed $package packages; data is kept"
+            apt_get remove -y "^$package.*"
+            return 1
+        fi
     fi
     svc start "$([ "$kind" = mysql ] && echo mysql || echo mariadb)" || return 1
     [ "$DRY" = true ] && return 0

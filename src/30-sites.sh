@@ -174,6 +174,17 @@ CONF
 CONF
 }
 
+# A reload returns before nginx has switched over, so wait for the new site.
+wait_until_live() {
+    local i
+    sleep 1
+    for i in 1 2 3 4 5 6 7 8; do
+        acme_reachable "$S_DOMAIN" --resolve "$S_DOMAIN:80:127.0.0.1" && return 0
+        sleep 0.5
+    done
+    return 0
+}
+
 # Write the configuration, test it, and put the old one back if nginx rejects it.
 apply_site() {
     local file="$NGINX_DIR/sites-available/$S_DOMAIN" link="$NGINX_DIR/sites-enabled/$S_DOMAIN" old="" out
@@ -187,7 +198,7 @@ apply_site() {
     render_vhost | write_file "$file" || return 1
     run ln -sfn "$file" "$link" || return 1
     [ "$DRY" = true ] && { save_site; return; }
-    if out=$(nginx -t 2>&1) && svc reload nginx; then save_site; return; fi
+    if out=$(nginx -t 2>&1) && svc reload nginx; then wait_until_live; save_site; return; fi
     err "Nginx rejected the configuration; undoing the change"
     printf '%s\n' "$out" | sed 's/^/    /' >&2
     if [ -n "$old" ]; then cp -p "$old" "$file"; else rm -f "$file" "$link"; fi

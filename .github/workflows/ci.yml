@@ -1,5 +1,8 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 permissions:
   contents: read
 
@@ -26,7 +29,9 @@ jobs:
           - { image: "debian:12", db: mariadb }
           - { image: "debian:13", db: mariadb }
     name: setup (${{ matrix.image }}, ${{ matrix.db }})
-    container: ${{ matrix.image }}
+    container:
+      image: ${{ matrix.image }}
+      options: --init   # clears finished processes, which the MySQL installer waits for
     steps:
       - uses: actions/checkout@v4
       - name: Set up the server
@@ -40,8 +45,13 @@ jobs:
   # A full virtual machine with systemd and a firewall, like a VPS.
   setup-vm:
     needs: tests
+    name: setup-vm (${{ matrix.db }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [mariadb, mysql]
     steps:
       - uses: actions/checkout@v4
       - name: Remove the software GitHub preinstalls
@@ -52,7 +62,7 @@ jobs:
             while path=$(command -v "$tool"); do sudo rm -f "$path"; hash -r; done
           done
       - name: Set up the server
-        run: sudo bash site-manager.sh setup --yes --env server --php 8.4 --db mariadb --node 24 --firewall
+        run: sudo bash site-manager.sh setup --yes --env server --php 8.4 --db ${{ matrix.db }} --node 24 --firewall
       - name: Use it
         run: sudo bash tests/smoke.sh
       - name: Log

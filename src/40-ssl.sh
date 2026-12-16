@@ -47,11 +47,12 @@ local_certificate() {
 }
 
 # Fetch a test file through the public address, as Let's Encrypt will.
-acme_reachable() {
-    local token="sm-$$-$RANDOM" body
+acme_reachable() { # acme_reachable DOMAIN [curl options]
+    local token="sm-$$-$RANDOM" body domain=$1
+    shift
     mkdir -p "$ACME_DIR/.well-known/acme-challenge" || return 1
     echo "$token" > "$ACME_DIR/.well-known/acme-challenge/$token"
-    body=$(curl -fsS -m 15 "http://$1/.well-known/acme-challenge/$token" 2>/dev/null)
+    body=$(curl -fsS -m 15 "$@" "http://$domain/.well-known/acme-challenge/$token" 2>/dev/null)
     rm -f "$ACME_DIR/.well-known/acme-challenge/$token"
     [ "$body" = "$token" ]
 }

@@ -417,7 +417,14 @@ install_database() {
         echo "Retrying after finishing interrupted package configuration"
         sleep 5
         finish_interrupted_installs
-        apt_install "$package" || return 1
+        if ! apt_install "$package"; then
+            tail -n 20 /var/log/mysql/error.log 2>/dev/null
+            # A half-installed package makes every later apt install fail.
+            # "remove" (not purge) leaves the data in /var/lib/mysql alone.
+            echo "Removing the half-installed $package packages; data is kept"
+            apt_get remove -y "^$package.*"
+            return 1
+        fi
     fi
     svc start "$([ "$kind" = mysql ] && echo mysql || echo mariadb)" || return 1
     [ "$DRY" = true ] && return 0
@@ -790,6 +797,17 @@ CONF
 CONF
 }
 
+# A reload returns before nginx has switched over, so wait for the new site.
+wait_until_live() {
+    local i
+    sleep 1
+    for i in 1 2 3 4 5 6 7 8; do
+        acme_reachable "$S_DOMAIN" --resolve "$S_DOMAIN:80:127.0.0.1" && return 0
+        sleep 0.5
+    done
+    return 0
+}
+
 # Write the configuration, test it, and put the old one back if nginx rejects it.
 apply_site() {
     local file="$NGINX_DIR/sites-available/$S_DOMAIN" link="$NGINX_DIR/sites-enabled/$S_DOMAIN" old="" out
@@ -803,7 +821,7 @@ apply_site() {
     render_vhost | write_file "$file" || return 1
     run ln -sfn "$file" "$link" || return 1
     [ "$DRY" = true ] && { save_site; return; }
-    if out=$(nginx -t 2>&1) && svc reload nginx; then save_site; return; fi
+    if out=$(nginx -t 2>&1) && svc reload nginx; then wait_until_live; save_site; return; fi
     err "Nginx rejected the configuration; undoing the change"
     printf '%s\n' "$out" | sed 's/^/    /' >&2
     if [ -n "$old" ]; then cp -p "$old" "$file"; else rm -f "$file" "$link"; fi
@@ -960,11 +978,12 @@ local_certificate() {
 }
 
 # Fetch a test file through the public address, as Let's Encrypt will.
-acme_reachable() {
-    local token="sm-$$-$RANDOM" body
+acme_reachable() { # acme_reachable DOMAIN [curl options]
+    local token="sm-$$-$RANDOM" body domain=$1
+    shift
     mkdir -p "$ACME_DIR/.well-known/acme-challenge" || return 1
     echo "$token" > "$ACME_DIR/.well-known/acme-challenge/$token"
-    body=$(curl -fsS -m 15 "http://$1/.well-known/acme-challenge/$token" 2>/dev/null)
+    body=$(curl -fsS -m 15 "$@" "http://$domain/.well-known/acme-challenge/$token" 2>/dev/null)
     rm -f "$ACME_DIR/.well-known/acme-challenge/$token"
     [ "$body" = "$token" ]
 }

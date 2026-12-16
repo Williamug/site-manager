@@ -4,7 +4,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 sm() { bash ./site-manager.sh "$@" --yes; }
-page() { curl -fsSk --retry 3 "$1" | grep -q "$2" || { echo "Unexpected answer from $1"; exit 1; }; }
+page() {
+    local body
+    body=$(curl -fsSk "$1") && [[ "$body" == *"$2"* ]] && return 0
+    echo "Unexpected answer from $1:"; printf '%s\n' "$body" | head -n 30
+    exit 1
+}
 
 sm new plain.test --empty --no-db --no-ssl
 page http://plain.test "It works"
