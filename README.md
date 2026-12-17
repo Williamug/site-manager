@@ -1,5 +1,6 @@
 # Site Manager
 
+[![Tests](https://img.shields.io/github/actions/workflow/status/Williamug/site-manager/ci.yml?branch=main&style=flat-square&logo=github&label=tests)](https://github.com/Williamug/site-manager/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Version](https://img.shields.io/github/v/release/Williamug/site-manager?style=flat-square&logo=github)
 ![Downloads](https://img.shields.io/github/downloads/Williamug/site-manager/total?style=flat-square&logo=github&color=brightgreen&cacheSeconds=300)
