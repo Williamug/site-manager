@@ -108,6 +108,12 @@ t "a rejected nginx config is rolled back" rollback
 perms() { fresh; laravel "$T/www/l"; fix_permissions "$T/www/l" && [ "$(mode "$T/www/l/.env")" = 640 ] &&
     [ -x "$T/www/l/vendor/bin/tool" ] && [ ! -x "$T/www/l/public/index.php" ] && [[ "$(mode "$T/www/l/storage/logs")" == *775 ]] && [ "$(mode "$T/www/l/public")" = 755 ]; }
 t "storage is writable, .env private, programs executable" perms
+new_laravel() {
+    fresh; MODE=$1; composer() { laravel .; printf 'APP_KEY=x\nAPP_ENV=local\nAPP_DEBUG=true\n' > .env; }
+    cmd_new l.test --laravel --no-ssl --no-db && cat "$T/www/l.test/.env" && [ "$(env_get "$T/www/l.test/.env" APP_DEBUG)" = "$2" ]
+}
+t "new Laravel sites on a server have debug mode off" new_laravel server false
+t "new Laravel sites on a computer keep debug mode on" new_laravel local true
 new_db() { fresh; laravel "$T/code/s"; cmd_new s.test --link "$T/code/s" --db --no-ssl && grep -q 'CREATE DATABASE IF NOT EXISTS `s_test`' "$T/sql" &&
     grep -q '^DB_DATABASE=s_test' "$T/code/s/.env" && load_site s.test && [ "$S_db" = s_test ]; }
 # SHOW DATABASES must come back empty here, which the stand-in does.

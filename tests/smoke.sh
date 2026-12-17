@@ -17,6 +17,7 @@ page http://plain.test "It works"
 sm new app.test --laravel --db --ssl
 page https://app.test "Laravel"
 grep -q '^DB_CONNECTION=mysql' /var/www/app.test/.env
+grep -q '^APP_DEBUG=false' /var/www/app.test/.env
 
 sm backup app.test
 sm delete app.test --files --drop-db

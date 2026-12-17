@@ -191,6 +191,10 @@ cmd_new() {
     detect_type "$S_path"
     [ "$DRY" = true ] && [ "$source" = laravel ] && S_type=laravel S_public=public
     [ "$source" = empty ] && S_type=php
+    # Laravel's installer writes a development .env, whose error pages show secrets.
+    if [ "$source" = laravel ] && is_server; then
+        env_set "$S_path/.env" APP_ENV production && env_set "$S_path/.env" APP_DEBUG false
+    fi
     ok "Type: $S_type, folder: $S_path"
     [ "$source" = copy ] && hint "The original in $value is unchanged."
 

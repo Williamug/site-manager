@@ -31,11 +31,12 @@ sudo site-manager setup --yes --env server --php 8.4 --db mariadb --node 24 --fi
 
 ### Set up a server from your own computer
 
-With site-manager on your computer (Linux, macOS or WSL), you never need to log in to the server:
+You never need to log in to the server. From Linux, macOS or WSL:
 
 ```bash
-site-manager remote root@203.0.113.10 setup
-site-manager remote root@203.0.113.10 new example.com --git git@github.com:you/app.git --ssl
+curl -fsSLO https://github.com/Williamug/site-manager/releases/latest/download/site-manager.sh
+bash site-manager.sh remote root@203.0.113.10 setup
+bash site-manager.sh remote root@203.0.113.10 new example.com --laravel --db --ssl
 ```
 
 It copies itself over SSH and runs the command there.
@@ -52,50 +53,36 @@ It copies itself over SSH and runs the command there.
 | New Laravel `.env` | `production`, debug off | Unchanged |
 | Firewall | Suggested | Not suggested |
 
-## Commands
+## Everyday use
 
-| Command | What it does |
+```bash
+sudo site-manager new example.com --git git@github.com:you/app.git --db --ssl
+sudo site-manager deploy example.com
+sudo site-manager backup example.com
+sudo site-manager doctor
+```
+
+`sudo site-manager` on its own opens a menu with the same actions.
+Add `--dry-run` to any command to see what it would change.
+
+| To do this | Use |
 |---|---|
-| `setup` | Install Nginx, PHP, a database, Node.js and Composer |
-| `doctor` | Check the server and every site, and say how to fix problems |
-| `new [domain]` | Add a site from `--laravel`, `--git URL`, `--copy DIR`, `--link DIR` or `--empty` |
-| `list` | Show all sites |
-| `deploy <domain>` | Pull, install, build and migrate; returns to the previous code if it fails |
-| `php <domain> [version]` | Change one site's PHP version (`php install 8.3` adds a version) |
-| `ssl <domain>` | Turn on HTTPS (also `ssl off`, `ssl renew`, `ssl status`) |
-| `worker <domain> on\|off` | Laravel queue worker and scheduler |
-| `permissions <domain>` | Repair file permissions |
-| `logs <domain>` | Follow a site's logs |
-| `backup <domain>` or `backup --all` | Save files and database (`--keep 7`, `--to DIR`) |
-| `restore <file>` | Restore a backup (`--as other-domain` to make a copy) |
-| `delete <domain>` | Remove a site; files and database stay unless you say otherwise |
-| `remote user@host <command>` | Run any command on another server |
-| `self-update` | Update site-manager |
+| Add a site | `new` from Laravel, Git, a folder or nothing |
+| Update its code | `deploy`, which goes back if it fails |
+| Turn on HTTPS | `ssl` |
+| Change its PHP version | `php` |
+| Run queues and the scheduler | `worker` |
+| Save and restore | `backup`, `restore` |
+| Find and fix problems | `doctor`, `logs`, `permissions` |
+| Remove it | `delete` |
 
-Add `--dry-run` to see what a command would change, or `--yes` to accept the defaults.
-`site-manager help` lists every option.
+## Documentation
 
-## Where things are
-
-| Path | Contents |
-|---|---|
-| `/etc/site-manager/config` | Mode, default PHP version, site owner |
-| `/etc/site-manager/sites/<domain>` | One small record for each site |
-| `/etc/nginx/site-manager/<domain>/*.conf` | **Your own Nginx rules.** The main site file is generated and gets overwritten |
-| `/etc/ssl/site-manager/` | Local certificates and their authority |
-| `/var/backups/sites/` | Backups |
-| `/var/lib/site-manager/nginx-old/` | Previous Nginx files |
-
-Backups leave out the top-level `vendor` and `node_modules`, which are reinstalled on restore.
-They contain `.env`, so keep them private.
-
-## Coming from version 3
-
-- Existing sites appear in `site-manager list` as they are. Their Nginx file is only replaced when
-  you change the site, and the old file is kept.
-- Version 3 backups can be restored, including the database that version 3 itself did not restore.
-- `check`, `fix-permissions`, `remove-ssl`, `update-ssl` and `check-ssl` still work.
-  `configure` is now `new <domain> --link <folder>`.
+- [Guides](docs/guides.md): set up a VPS, develop locally, deploy, schedule backups, move servers
+- [Commands](docs/commands.md): every command, option and file location
+- [Troubleshooting](docs/troubleshooting.md): what to do when something fails
+- [Upgrading from version 3](docs/upgrading.md)
+- [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Uninstall
 
@@ -105,6 +92,6 @@ sudo rm /usr/local/bin/site-manager
 
 Your sites keep running.
 
-## More
+## Help
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/Williamug/site-manager/issues)
+Open an [issue](https://github.com/Williamug/site-manager/issues). MIT licensed; see [LICENSE](LICENSE).
