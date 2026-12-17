@@ -34,60 +34,25 @@ Security vulnerabilities should not be reported publicly to avoid potential expl
 - **Fix timeline**: Varies based on severity and complexity
 - **Disclosure**: After fix is released (coordinated disclosure)
 
-## Security Best Practices
+## How Site Manager protects a server
 
-When using Site Manager:
+- **Files:** you own a site's files and the web server can read them. It can write only to Laravel's `storage`,
+  `bootstrap/cache` and `database` folders. `.env` is readable by you and the web server only.
+- **Databases:** each site can have its own database and user with a random password. Passwords are not put in
+  command arguments, where other users could see them.
+- **Backups:** readable by root only. They contain `.env` and the database, so treat copies as secrets.
+- **Firewall:** optional. Opens HTTP, HTTPS and every port SSH is using.
+- **Laravel:** debug mode is turned off in `.env` files created on a server.
 
-### Server Security
-- Keep your system updated: `sudo apt update && sudo apt upgrade`
-- Use strong passwords for database users
-- Configure UFW firewall properly
-- Regular security audits of your server
+## Good to know
 
-### SSL/TLS Security
-- Use Let's Encrypt for production domains
-- Keep certificates updated
-- Monitor certificate expiration
-- Use strong cipher suites (Site Manager configures these automatically)
+### Root access
+Site Manager runs as root, because it installs packages and configures services. Composer, npm and Git run as
+the user who owns the sites. Only clone repositories you trust: their install scripts run on your server.
 
-### File Permissions
-- Follow Site Manager's permission recommendations
-- Avoid running with unnecessary root privileges
-- Regular permission audits for web directories
-
-### Database Security
-- Use strong database passwords
-- Limit database user privileges
-- Regular database backups
-- Consider encryption for sensitive data
-
-## Known Security Considerations
-
-### Root Privileges
-Site Manager requires sudo/root privileges for:
-- Installing system packages
-- Configuring web server
-- Managing SSL certificates
-- Setting file permissions
-
-**Mitigation**: Only run Site Manager on systems you control and trust.
-
-### File System Access
-Site Manager creates and modifies files in:
-- `/etc/nginx/` - Web server configuration
-- `/var/www/` - Web content
-- `/etc/ssl/` - SSL certificates
-- `/etc/hosts` - Domain resolution
-
-**Mitigation**: Review generated configurations before deployment.
-
-### Network Access
-Site Manager makes network requests to:
-- GitHub API (for updates)
-- Let's Encrypt servers (for SSL certificates)
-- Package repositories (for software installation)
-
-**Mitigation**: Use on trusted networks and verify SSL certificates.
+### Network access
+It downloads from your distribution's package servers, packages.sury.org (PHP), deb.nodesource.com and nodejs.org
+(Node.js), getcomposer.org, Let's Encrypt and GitHub.
 
 ### Installer
 The installer downloads over HTTPS from GitHub Releases, checks that the file is a complete script,
@@ -111,11 +76,6 @@ Subscribe to releases on GitHub to stay informed about security updates.
 
 We appreciate security researchers who help improve Site Manager's security. Contributors will be acknowledged in release notes (with permission).
 
-## Questions?
+## Questions
 
-For security-related questions that are not vulnerabilities:
-- Open a GitHub Discussion
-- Tag with "security" label
-- Check existing security documentation
-
-Thank you for helping keep Site Manager secure! 🔒
+For questions that are not vulnerabilities, open an [issue](https://github.com/Williamug/site-manager/issues).

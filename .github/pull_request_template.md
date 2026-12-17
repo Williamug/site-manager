@@ -22,7 +22,7 @@ Related to #(issue number)
 ## Testing
 - [ ] I have tested this change locally
 - [ ] I have added tests that prove my fix is effective or that my feature works
-- [ ] New and existing unit tests pass locally with my changes
+- [ ] I ran `./build.sh` and `./tests/run.sh` passes
 - [ ] I have tested on a clean Ubuntu/Debian system
 
 ## Testing Environment

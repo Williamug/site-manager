@@ -25,7 +25,18 @@ Change `src/`, run the build, and commit both. Never edit `site-manager.sh` dire
 - Keep secrets out of command arguments, where other users can see them.
 - Stay compatible with bash 3.2, because `remote` also runs on macOS.
 
+## Tests
+
+| Command | What it does |
+|---|---|
+| `./tests/run.sh` | Fast tests in a temporary folder, safe on any machine. Run before every commit |
+| `tests/smoke.sh` | Creates, backs up and restores real sites. **Only for a server you can throw away** |
+
+Pull requests run both on GitHub, after a real setup on clean Debian and Ubuntu systems. Add a test for every bug you fix.
+
 ## Release
 
 1. Set `VERSION` in `src/00-core.sh`, update `CHANGELOG.md` and run `./build.sh`.
-2. Create the GitHub release and attach `site-manager.sh`. The installer and `self-update` download that file.
+2. Merge, and wait for the checks to pass.
+3. Create a GitHub release tagged with the version, such as `4.0.0`, and attach `site-manager.sh` and `install.sh`.
+   The installer and `self-update` download `site-manager.sh` from the latest release.

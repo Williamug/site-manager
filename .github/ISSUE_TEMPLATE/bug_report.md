@@ -12,10 +12,10 @@ A clear and concise description of what the bug is.
 
 ## Environment
 - **OS**: [e.g., Ubuntu 22.04, Debian 11]
-- **Site Manager Version**: [e.g., 2.1.0]
+- **Site Manager Version**: [output of `site-manager version`]
 - **PHP Version**: [e.g., 8.3]
 - **Nginx Version**: [e.g., 1.18]
-- **Installation Method**: [Enhanced installer / Manual installation]
+- **Installation Method**: [installer / remote]
 
 ## Steps to Reproduce
 1. Go to '...'
@@ -39,7 +39,8 @@ If applicable, add screenshots to help explain your problem.
 ## Configuration Files
 If relevant, please share (sanitized) configuration files:
 - Nginx configuration
-- Site Manager output
+- Output of `sudo site-manager doctor`
+- The end of `/var/log/site-manager/site-manager.log`
 - System logs
 
 ## Additional Context

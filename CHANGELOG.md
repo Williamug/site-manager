@@ -5,7 +5,9 @@ All notable changes to Site Manager will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - 4.0.0
+## [Unreleased]
+
+## [4.0.0] - 2026-12-17
 
 Rewritten from the ground up for both VPS/cloud servers and local Linux computers.
 
@@ -35,6 +37,11 @@ Rewritten from the ground up for both VPS/cloud servers and local Linux computer
 - Turning on the firewall could block SSH on a custom port
 - The installed program could be edited by the user who installed it
 - `.env` files were readable by every user
+- One failed download could make PHP, Node.js and Composer fail too; downloads are now retried
+- A failed database install broke every later install; it is now removed, and its data kept
+- Laravel could not reach MySQL on systems without systemd
+- The welcome page for new sites had a PHP error
+- `check` stopped at the first missing program
 
 
 ## [3.0.0] - 2025-09-19
