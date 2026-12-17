@@ -1,0 +1,231 @@
+#!/bin/bash
+# Tests for site-manager: ./tests/run.sh
+# They work in a temporary folder, with system commands replaced by stand-ins,
+# so nothing is installed or changed. They do not prove that real packages
+# install; that needs a real Debian or Ubuntu machine.
+cd "$(dirname "$0")/.." || exit 1
+./build.sh --check || exit 1
+
+T=$(cd "$(mktemp -d)" && pwd -P)
+trap 'rm -rf "$T"' EXIT
+export SM_LIB=1 SM_WEB_ROOT="$T/www" SM_NGINX_DIR="$T/nginx" SM_CONFIG_DIR="$T/etc" SM_STATE_DIR="$T/state" \
+    SM_BACKUP_DIR="$T/backups" SM_LOG_DIR="$T/log" SM_SSL_DIR="$T/ssl" SM_LE_DIR="$T/le" SM_HOSTS_FILE="$T/hosts"
+. ./site-manager.sh
+SELF="$PWD/site-manager.sh"
+
+# ----- stand-ins -----
+NGINX_OK=0
+nginx() { case "$1" in -v) echo "nginx version: nginx/${NGINX_V:-1.24.0}" >&2 ;; -t) return "$NGINX_OK" ;; esac; }
+svc() { echo "svc $*" >> "$T/calls"; }
+chown() { :; }
+getent() { echo "u:x:1:1::$T/home:/bin/bash"; }
+runuser() { shift 3; "$@"; }
+as_user() { local d=$1; shift; [ "$DRY" = true ] && return 0; ( cd "$d" && "$@" ); }
+apt_get() { echo "apt $*" >> "$T/calls"; }
+php_installed() { printf '8.3\n8.4\n'; }
+db_server() { echo /usr/sbin/mariadbd; }
+db_connect() { return 0; }
+db_sql() { printf '%s\n' "$1" >> "$T/sql"; }
+dump_database() { echo "-- dump of $1" > "$2"; }
+import_database() { echo "import $1 $(cat "$2")" >> "$T/calls"; }
+wait_until_live() { :; }
+composer_install() { :; }
+artisan() { :; }
+curl() { return 1; }
+is_server() { [ "${MODE:-server}" = server ]; }
+git() { # the example address is served from a local repository
+    local a=("$@") i
+    for i in "${!a[@]}"; do [ "${a[$i]}" = https://example.com/up.git ] && a[$i]="$T/up"; done
+    command git "${a[@]}"
+}
+
+PASS=0 FAIL=0
+t() {
+    local name=$1; shift
+    if ( "$@" ) > "$T/out" 2>&1 < /dev/null; then PASS=$((PASS + 1)); printf 'ok    %s\n' "$name"
+    else FAIL=$((FAIL + 1)); printf 'FAIL  %s\n' "$name"; sed 's/^/      /' "$T/out"; fi
+}
+no() { ! "$@"; }
+fresh() {
+    rm -rf "${T:?}"/{www,nginx,etc,state,backups,ssl,home,code,x,calls,sql}
+    mkdir -p "$T"/{www,nginx/sites-available,nginx/sites-enabled,etc/sites,state,home}
+    printf '127.0.0.1 localhost\n' > "$T/hosts"; : > "$T/calls"; : > "$T/sql"
+}
+laravel() {
+    mkdir -p "$1"/{public,storage/logs,bootstrap/cache,database,vendor/bin,resources/views/vendor/mail}
+    echo '<?php' > "$1/artisan"; echo '{}' > "$1/composer.json"; echo '<?php' > "$1/public/index.php"
+    echo 'echo' > "$1/vendor/bin/tool"; chmod 755 "$1/vendor/bin/tool"
+    echo view > "$1/resources/views/vendor/mail/a.php"
+    printf 'APP_KEY=x\nDB_CONNECTION=mysql\nDB_DATABASE=shop\n' > "$1/.env"
+}
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+vhost() { cat "$T/nginx/sites-available/$1"; }
+empty_site() { cmd_new "$1" --empty --no-ssl --no-db; }
+
+# ----- names and files -----
+good_names() { valid_domain a.test && valid_domain www.my-app.co.ug && valid_domain localhost; }
+t "accepts normal domains" good_names
+bad_names() { local d; for d in "" ../x "a b" "a;b" -a.com a..b a/b 'x$y'; do if valid_domain "$d"; then echo "accepted: $d"; return 1; fi; done; }
+t "rejects unsafe domains" bad_names
+hosts_edit() {
+    printf '127.0.0.1 localhost\n127.0.0.1 app.test\n127.0.0.1 myapp.test\n127.0.0.1 x.test app.test\n10.0.0.1 app.test\n' > "$T/hosts"
+    hosts_remove app.test; cat "$T/hosts"
+    [ "$(cat "$T/hosts")" = $'127.0.0.1 localhost\n127.0.0.1 myapp.test\n127.0.0.1 x.test\n10.0.0.1 app.test' ]
+}
+t "removing app.test keeps myapp.test in hosts" hosts_edit
+hosts_new() { fresh; hosts_add myapp.test; hosts_add app.test; hosts_add app.test; [ "$(grep -c test "$T/hosts")" = 2 ]; }
+t "app.test is added even when myapp.test exists" hosts_new
+env_edit() {
+    printf 'A=1\n# DB_HOST=x\nAPP_URL="http://a"\n' > "$T/e"; env_set "$T/e" DB_HOST 'l&o\c'; env_set "$T/e" NEW v; cat "$T/e"
+    [ "$(cat "$T/e")" = $'A=1\nDB_HOST=l&o\\c\nAPP_URL="http://a"\nNEW=v' ] && [ "$(env_get "$T/e" APP_URL)" = http://a ]
+}
+t ".env values are set in place" env_edit
+quoting() { local got want; got=$(sql_quote "a'b\\c"); want="'a''b\\\\c'"; echo "got $got want $want"; [ "$got" = "$want" ]; }
+t "SQL values are quoted" quoting
+ports() { sshd() { echo "port 2222"; }; ss() { :; }; SSH_CONNECTION="1.1.1.1 5 2.2.2.2 2200"; [ "$(ssh_ports)" = $'2200\n2222' ]; }
+t "the firewall learns custom SSH ports" ports
+
+# ----- sites -----
+new_empty() { fresh; empty_site app.test && [ -f "$T/www/app.test/index.html" ] && hosts_has app.test &&
+    vhost app.test | grep -q "root $T/www/app.test;" && [ -L "$T/nginx/sites-enabled/app.test" ]; }
+t "a new site is created" new_empty
+public_hosts() { fresh; empty_site shop.com && no hosts_has shop.com; }
+t "a public site is not put in hosts on a server" public_hosts
+bad_folder() { local f; fresh; for f in .. . a/b .x; do ( cmd_new a.test --empty --folder "$f" ) && return 1; done; return 0; }
+t "folders outside the web root are refused" bad_folder
+keeps() { fresh; mkdir -p "$T/www/a.test"; echo mine > "$T/www/a.test/index.php"; ( empty_site a.test ); [ "$(cat "$T/www/a.test/index.php")" = mine ]; }
+t "an existing folder is never overwritten" keeps
+linked() { fresh; laravel "$T/code/shop"; cmd_new shop.com --link "$T/code/shop" --php 8.3 --no-ssl --no-db && load_site shop.com &&
+    [ "$S_type/$S_public/$S_php" = laravel/public/8.3 ] && vhost shop.com | grep -q 'php8.3-fpm.sock' && grep -q 'APP_URL=http://shop.com' "$T/code/shop/.env"; }
+t "linking a Laravel project detects it" linked
+rollback() {
+    local was
+    fresh; empty_site a.test; was=$(vhost a.test); load_site a.test; S_php=8.3; NGINX_OK=1
+    apply_site && return 1
+    [ "$(vhost a.test)" = "$was" ] && load_site a.test && [ "$S_php" = 8.4 ]
+}
+t "a rejected nginx config is rolled back" rollback
+perms() { fresh; laravel "$T/www/l"; fix_permissions "$T/www/l" && [ "$(mode "$T/www/l/.env")" = 640 ] &&
+    [ -x "$T/www/l/vendor/bin/tool" ] && [ ! -x "$T/www/l/public/index.php" ] && [[ "$(mode "$T/www/l/storage/logs")" == *775 ]] && [ "$(mode "$T/www/l/public")" = 755 ]; }
+t "storage is writable, .env private, programs executable" perms
+new_db() { fresh; laravel "$T/code/s"; cmd_new s.test --link "$T/code/s" --db --no-ssl && grep -q 'CREATE DATABASE IF NOT EXISTS `s_test`' "$T/sql" &&
+    grep -q '^DB_DATABASE=s_test' "$T/code/s/.env" && load_site s.test && [ "$S_db" = s_test ]; }
+# SHOW DATABASES must come back empty here, which the stand-in does.
+t "--db creates a database and fills in .env" new_db
+old_site() {
+    fresh; laravel "$T/www/old"
+    printf 'server {\n  listen 80;\n  server_name old.com www.old.com;\n  root %s/public;\n  fastcgi_pass unix:/var/run/php/php8.3-fpm.sock;\n  ssl_certificate /etc/letsencrypt/live/old.com/fullchain.pem; # x\n}\n' "$T/www/old" > "$T/nginx/sites-available/old.com"
+    load_site old.com; echo "$S_path|$S_public|$S_php|$S_type|$S_ssl|$S_aliases"
+    [ "$S_path|$S_public|$S_php|$S_type|$S_ssl|$S_aliases" = "$T/www/old|public|8.3|laravel|letsencrypt|www.old.com" ]
+}
+t "sites from version 3 are understood" old_site
+old_files() { fresh; touch "$T/nginx/sites-available/"{a.test,a.test.backup.20250101_000000,default}; [ "$(list_sites)" = a.test ]; }
+t "old nginx backup files are not listed as sites" old_files
+
+# ----- deleting -----
+del() { fresh; empty_site a.test; YES=true; cmd_delete a.test "$@"; }
+del_keep() { del && [ -d "$T/www/a.test" ] && no site_exists a.test; }
+t "delete keeps files unless asked" del_keep
+del_files() { del --files && [ ! -e "$T/www/a.test" ]; }
+t "delete --files removes them" del_files
+del_unsure() { fresh; empty_site a.test; ( cmd_delete a.test --files ); [ -d "$T/www/a.test" ] && site_exists a.test; }
+t "delete needs confirmation" del_unsure
+root_safe() { fresh; mkdir -p "$T/www/other"; reset_site bad.test; S_path="$T/www"; save_site; YES=true; cmd_delete bad.test --files; [ -d "$T/www/other" ]; }
+t "the whole web root can never be deleted" root_safe
+shared() { fresh; empty_site a.test; cmd_new b.test --link "$T/www/a.test" --no-ssl --no-db; YES=true; cmd_delete a.test --files; [ -d "$T/www/a.test" ]; }
+t "a folder used by another site is kept" shared
+
+# ----- certificates -----
+ssl_local() { fresh; cmd_new a.test --empty --ssl --no-db --alias api.a.test && openssl verify -CAfile "$T/ssl/ca.crt" "$T/ssl/a.test.crt" &&
+    openssl x509 -in "$T/ssl/a.test.crt" -noout -text | grep -q 'DNS:api.a.test' && vhost a.test | grep -q 'listen 443 ssl http2' && [ "$(mode "$T/ssl/ca.key")" = 600 ]; }
+t "a local certificate is signed by the local authority" ssl_local
+http2() { NGINX_V=1.27.1; reset_site a.test; S_ssl=self; render_vhost > "$T/v"; grep -q 'http2 on;' "$T/v" && no grep -q 'ssl http2' "$T/v"; }
+t "newer nginx gets the new http2 setting" http2
+ssl_removed() { ssl_local && cmd_ssl off a.test && no grep -q 443 "$T/nginx/sites-available/a.test" && [ ! -e "$T/ssl/a.test.key" ]; }
+t "HTTPS can be turned off" ssl_removed
+dev_names() { no is_local_domain x.dev && MODE=local && is_local_domain x.dev; }
+t ".dev is public on a server, local on a computer" dev_names
+unreachable() { fresh; certbot() { return 1; }; cmd_new shop.com --empty --no-db --ssl; vhost shop.com | grep -q 'listen 80' && no grep -q 443 "$T/nginx/sites-available/shop.com"; }
+t "a failed certificate leaves the site on HTTP" unreachable
+
+# ----- backups -----
+bk() { fresh; laravel "$T/www/shop.test"; mkdir -p "$T/www/shop.test/storage/app/public"; ln -s ../storage/app/public "$T/www/shop.test/public/storage"
+    cmd_new shop.test --link "$T/www/shop.test" --no-ssl --no-db && cmd_backup shop.test && F=$(ls "$T"/backups/*.tar.gz); }
+roundtrip() { bk || return 1; rm -rf "$T/www/shop.test"; cmd_restore "$F" --as shop.test && grep -q 'import shop -- dump of shop' "$T/calls" &&
+    [ -f "$T/www/shop.test/resources/views/vendor/mail/a.php" ] && [ ! -e "$T/www/shop.test/vendor" ] && [ -L "$T/www/shop.test/public/storage" ]; }
+t "backup and restore bring back files and database" roundtrip
+bk_private() { bk && [ "$(mode "$F")" = 600 ]; }
+t "backups are private" bk_private
+bk_fail() { dump_database() { return 1; }; ( bk ) && return 1; [ -z "$(ls "$T/backups")" ]; }
+t "a failed database dump fails the backup" bk_fail
+copy_as() { bk && cmd_restore "$F" --as copy.test && grep -q 'import copy_test' "$T/calls" && no grep -q 'import shop ' "$T/calls" && [ -d "$T/www/shop.test" ]; }
+t "restoring under a new name uses its own database" copy_as
+v3() { fresh; laravel "$T/x/shop_1_temp/shop"; rm -rf "$T/x/shop_1_temp/shop/vendor"; echo '-- v3' > "$T/x/shop_1_temp/db_dump.sql"
+    tar -czf "$T/shop_1.tar.gz" -C "$T/x" shop_1_temp; cmd_restore "$T/shop_1.tar.gz" --as s.test && grep -q 'import shop -- v3' "$T/calls" && [ -f "$T/www/s.test/artisan" ]; }
+t "version 3 backups restore, database included" v3
+bk_keep() { bk || return 1; local i; for i in 1 2 3; do touch -t "20200${i}010000" "$T/backups/shop.test_2020010${i}_000000.tar.gz"; done
+    load_site shop.test; sleep 1; backup_one "$T/backups" 2; ls "$T/backups"; [ "$(ls "$T/backups" | wc -l)" -eq 2 ] && [ -e "$F" ]; }
+t "--keep removes only older backups" bk_keep
+
+# ----- deploy -----
+commit() { ( cd "$T/up" && echo "$1" > index.php && command git add . && command git -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm "$1" ); }
+repo() { fresh; rm -rf "$T/up"; command git init -q "$T/up"; commit 1 && cmd_new d.test --git https://example.com/up.git --no-ssl --no-db; }
+page() { cat "$T/www/d.test/index.php"; }
+dep() { repo && commit 2 && cmd_deploy d.test && [ "$(page)" = 2 ]; }
+t "deploy pulls new code" dep
+dep_fail() { repo && commit 2 || return 1; deploy_steps() { return 1; }; cmd_deploy d.test && return 1; [ "$(page)" = 1 ]; }
+t "a failed deploy goes back" dep_fail
+dep_dirty() { repo && commit 2 || return 1; echo edit > "$T/www/d.test/index.php"; ( cmd_deploy d.test ) && return 1; [ "$(page)" = edit ]; }
+t "deploy refuses to lose local edits" dep_dirty
+
+# ----- setup and commands -----
+setup_with() { # setup_with FAILING_FUNCTION
+    local f
+    fresh; YES=true; start_log setup
+    for f in finish_interrupted_installs add_php_repo install_nginx install_php install_database install_node install_composer prepare_web_root setup_firewall; do
+        eval "$f() { echo $f >> '$T/calls'; }"
+    done
+    eval "$1() { echo boom; return 1; }"
+    have() { [ "$1" = apt-get ]; }; db_server() { :; }; svc_active() { false; }; needs_swap() { false; }; run() { :; }
+    cmd_setup --env server --php 8.4 --db mysql --node 24 --firewall --user "$(id -un)" > "$T/setup" 2>&1 && return 1
+    cat "$T/setup"; grep -q boom "$T/setup" && grep -q setup_firewall "$T/calls"
+}
+setup_db() { setup_with install_database && grep -q install_node "$T/calls" && grep -q '✗ Database (mysql)$' "$T/setup" && [ "$(conf php_version)" = 8.4 ]; }
+t "a failed database does not stop setup, and is reported" setup_db
+setup_php() { setup_with install_php && grep -q '✗ PHP 8.4$' "$T/setup" && [ -z "$(conf php_version)" ]; }
+t "a PHP version that failed is not made the default" setup_php
+db_cleanup() {
+    fresh; sleep() { :; }; finish_interrupted_installs() { :; }; write_file() { cat > /dev/null; }
+    apt_get() { echo "apt $*" >> "$T/calls"; [ "$1" = remove ]; }; run() { echo "run $*" >> "$T/calls"; }
+    install_database mysql && return 1
+    cat "$T/calls"; grep -qF 'apt remove -y ^mysql-server.*' "$T/calls" && no grep -qE 'purge|/var/lib/mysql' "$T/calls"
+}
+t "a failed database is removed so apt keeps working, data untouched" db_cleanup
+apt_retry() {
+    fresh; sleep() { :; }
+    apt_get() { echo "apt $*" >> "$T/calls"; case "$*" in *--download-only*) [ "$(grep -c download-only "$T/calls")" -ge 2 ] ;; esac; }
+    apt_install rsync && cat "$T/calls" && [ "$(grep -c 'apt update' "$T/calls")" = 1 ] && [ "$(tail -n 1 "$T/calls")" = "apt install -y --no-install-recommends rsync" ]
+}
+t "a failed download is retried with fresh package lists" apt_retry
+no_base() {
+    fresh; YES=true; start_log setup
+    finish_interrupted_installs() { :; }; base_packages() { return 1; }; install_nginx() { echo reached >> "$T/calls"; }
+    have() { [ "$1" = apt-get ]; }; run() { :; }
+    ( cmd_setup --env server --php 8.4 --db none --node none --no-firewall --user "$(id -un)" ) && return 1
+    no grep -q reached "$T/calls"
+}
+t "setup stops early when the base tools cannot be installed" no_base
+no_meminfo() { [ -e /proc/meminfo ] || [ "$(mem_mb)/$(swap_mb)" = 0/0 ]; }
+t "missing memory information is handled" no_meminfo
+dry() { local before; fresh; before=$(cd "$T" && find www nginx etc state | sort); DRY=true; cmd_new z.test --empty --ssl --db; [ "$before" = "$(cd "$T" && find www nginx etc state | sort)" ]; }
+t "--dry-run changes nothing" dry
+unknown() { SM_LIB='' bash ./site-manager.sh nonsense; [ $? -eq 2 ]; }
+t "unknown commands are refused" unknown
+remote_run() {
+    ssh() { local last="${!#}"; case "$last" in *mktemp*) cat > "$T/sent"; echo /tmp/x ;; *install*) echo "$last" > "$T/ran" ;; esac; }
+    cmd_remote -p 2222 root@192.0.2.1 new "a b" --yes && cmp "$T/sent" site-manager.sh && grep -qF 'site-manager new a\ b --yes' "$T/ran"
+}
+t "remote copies itself and passes arguments on" remote_run
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

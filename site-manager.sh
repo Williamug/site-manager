@@ -1,4353 +1,1945 @@
 #!/bin/bash
-# Comprehensive Server & Site Management Tool v2.0
+# site-manager: https://github.com/Williamug/site-manager (MIT)
+# Built from src/ by build.sh. Change the files in src/, not this one.
 
-set -eo pipefail
+# ---------------------------------------------------------------------------
+# core: constants, output, prompts, command running, key=value files
+# ---------------------------------------------------------------------------
+set -uo pipefail
+# No `set -e`: every step checks its own result, so one failure never ends the
+# program silently. Must stay bash 3.2 compatible (`remote` also runs on macOS).
 
-# Configuration
-WEB_ROOT="/var/www"
-NGINX_DIR="/etc/nginx"
-CONFIG_DIR="/etc/site-manager"
-LOG_DIR="/var/log/site-manager"
-BACKUP_DIR="/var/backups/sites"
-PHP_SOCKET="/run/php/php@VERSION@-fpm.sock"
+VERSION="4.0.0"
+REPO="Williamug/site-manager"
+MARKER="# Managed by site-manager"
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
+# Overridable so the test suite can run against a scratch directory.
+WEB_ROOT="${SM_WEB_ROOT:-/var/www}"
+NGINX_DIR="${SM_NGINX_DIR:-/etc/nginx}"
+CONFIG_DIR="${SM_CONFIG_DIR:-/etc/site-manager}"
+STATE_DIR="${SM_STATE_DIR:-/var/lib/site-manager}"
+BACKUP_DIR="${SM_BACKUP_DIR:-/var/backups/sites}"
+LOG_DIR="${SM_LOG_DIR:-/var/log/site-manager}"
+SSL_DIR="${SM_SSL_DIR:-/etc/ssl/site-manager}"
+LE_DIR="${SM_LE_DIR:-/etc/letsencrypt/live}"
+HOSTS_FILE="${SM_HOSTS_FILE:-/etc/hosts}"
+BIN_PATH="/usr/local/bin/site-manager"
+ACME_DIR="$STATE_DIR/acme"
+CONFIG_FILE="$CONFIG_DIR/config"
+SITES_DIR="$CONFIG_DIR/sites"
+LOG_FILE=/dev/null
 
-# Function to get default PHP version from installed PHP-FPM socket(s)
-get_default_php_version() {
-    local socket
-    socket=$(ls /run/php/php*-fpm.sock 2>/dev/null | head -n 1)
-    if [ -n "$socket" ]; then
-        echo "$socket" | sed -E 's/.*php([0-9]+\.[0-9]+)-fpm.sock/\1/'
+YES=false      # --yes: accept defaults, never prompt
+DRY=false      # --dry-run: print changes instead of making them
+
+# Debian keeps nginx and database servers in sbin, outside a normal user's PATH.
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+export PATH
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    RED=$'\033[31m' GREEN=$'\033[32m' YELLOW=$'\033[33m' BLUE=$'\033[36m'
+    BOLD=$'\033[1m' DIM=$'\033[2m' NC=$'\033[0m'
+else
+    RED='' GREEN='' YELLOW='' BLUE='' BOLD='' DIM='' NC=''
+fi
+
+title() { printf '\n%s%s%s\n' "$BOLD$BLUE" "$*" "$NC"; }
+say()   { printf '  %s\n' "$*"; }
+ok()    { printf '  %s✓%s %s\n' "$GREEN" "$NC" "$*"; }
+warn()  { printf '  %s!%s %s\n' "$YELLOW" "$NC" "$*" >&2; }
+err()   { printf '  %s✗%s %s\n' "$RED" "$NC" "$*" >&2; }
+hint()  { printf '    %s%s%s\n' "$DIM" "$*" "$NC"; }
+die()   { err "$*"; exit 1; }
+have()  { command -v "$1" >/dev/null 2>&1; }
+
+# ----- prompts --------------------------------------------------------------
+interactive() { [ "$YES" = false ] && [ -t 0 ]; }
+
+# ask "Question" "default" -> REPLY
+ask() {
+    REPLY="${2:-}"
+    interactive || return 0
+    local input
+    printf '  %s?%s %s%s ' "$BLUE" "$NC" "$1" "${2:+ [$2]}:"
+    IFS= read -r input || { echo; die "Input ended"; }
+    REPLY="${input:-${2:-}}"
+}
+
+ask_secret() {
+    REPLY=""
+    interactive || return 0
+    printf '  %s?%s %s: ' "$BLUE" "$NC" "$1"
+    IFS= read -rs REPLY || { echo; die "Input ended"; }
+    echo
+}
+
+# confirm "Question" y|n  (non-interactive runs take the default)
+confirm() {
+    local default="${2:-n}" label="y/N" input
+    [ "$default" = y ] && label="Y/n"
+    if interactive; then
+        printf '  %s?%s %s [%s] ' "$BLUE" "$NC" "$1" "$label"
+        IFS= read -r input || { echo; die "Input ended"; }
     else
-        echo "8.1"
+        input=""
     fi
+    case "${input:-$default}" in [Yy]*) return 0 ;; *) return 1 ;; esac
 }
 
-DEFAULT_PHP_VERSION=$(get_default_php_version)
+# For irreversible actions: the name must be typed, or --yes given explicitly.
+confirm_typed() {
+    [ "$YES" = true ] && return 0
+    [ -t 0 ] || { err "$1: add --yes to confirm without a terminal"; return 1; }
+    local input
+    warn "$1"
+    printf '  %s?%s Type %s%s%s to confirm: ' "$BLUE" "$NC" "$BOLD" "$2" "$NC"
+    IFS= read -r input || return 1
+    [ "$input" = "$2" ]
+}
 
-# Helper function to get PHP version
-get_php_version() {
-    # First check if php_version is already set (from setup_server)
-    if [ -n "$php_version" ]; then
-        echo "$php_version"
-        return
+# choose "Question" default_number "value|label"... -> REPLY is the value
+choose() {
+    local question=$1 default=$2 i=0 input item
+    shift 2
+    if ! interactive; then
+        item="${!default}"; REPLY="${item%%|*}"; return 0
     fi
-
-    # Check config file
-    if [ -f "$CONFIG_DIR/config" ] && grep -q "php_version=" "$CONFIG_DIR/config"; then
-        grep "php_version=" "$CONFIG_DIR/config" | cut -d'=' -f2
-        return
-    fi
-
-    # Fallback to auto-detection
-    get_default_php_version
-}
-
-# ---------- Core Functions ----------
-show_header() {
-    clear
-    echo -e "${BLUE}"
-    echo "=============================================="
-    echo "        WELCOME TO SITE MANAGER"
-    echo "=============================================="
-    echo -e "${NC}"
-}
-
-get_current_user() {
-    if [ -n "$SUDO_USER" ]; then
-        echo "$SUDO_USER"
-    else
-        id -un
-    fi
-}
-
-# Function to check available memory
-check_memory() {
-    local available_mb=$(free -m | awk 'NR==2{printf "%.0f", $7}')
-    echo "$available_mb"
-}
-
-# Function to create swap if needed for low memory systems
-ensure_swap() {
-    local mem_mb=$(check_memory)
-    echo -e "\n${BLUE}Checking system memory: ${mem_mb}MB available${NC}"
-
-    if [ "$mem_mb" -lt 512 ]; then
-        echo -e "${YELLOW}⚠️  Low memory detected. Checking swap space...${NC}"
-
-        local swap_mb=$(free -m | awk 'NR==3{printf "%.0f", $2}')
-        echo "Current swap: ${swap_mb}MB"
-
-        if [ "$swap_mb" -lt 1024 ]; then
-            echo -e "${YELLOW}Creating temporary swap file for installation...${NC}"
-
-            # Check if swap file already exists
-            if [ ! -f /swapfile ]; then
-                read -p "Create 1GB swap file to help with installation? [Y/n] " create_swap
-                if [[ ! "$create_swap" =~ ^[Nn]$ ]]; then
-                    if sudo fallocate -l 1G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1024 count=1048576 2>/dev/null; then
-                        sudo chmod 600 /swapfile
-                        sudo mkswap /swapfile >/dev/null 2>&1
-                        sudo swapon /swapfile
-                        echo -e "${GREEN}✅ Temporary swap created successfully${NC}"
-                        echo -e "${BLUE}💡 Swap will be removed after installation${NC}"
-                        return 0
-                    else
-                        echo -e "${YELLOW}⚠️  Failed to create swap, continuing anyway...${NC}"
-                    fi
-                fi
-            else
-                echo -e "${GREEN}✅ Swap file already exists${NC}"
-            fi
-        else
-            echo -e "${GREEN}✅ Sufficient swap space available${NC}"
+    printf '\n  %s%s%s\n' "$BOLD" "$question" "$NC"
+    for item in "$@"; do i=$((i + 1)); printf '    %2d) %s\n' "$i" "${item#*|}"; done
+    while true; do
+        printf '  %s?%s Choice [%s]: ' "$BLUE" "$NC" "$default"
+        IFS= read -r input || { echo; die "Input ended"; }
+        input="${input:-$default}"
+        if [[ "$input" =~ ^[0-9]{1,3}$ ]] && [ "$input" -ge 1 ] && [ "$input" -le $# ]; then
+            item="${!input}"; REPLY="${item%%|*}"; return 0
         fi
-    else
-        echo -e "${GREEN}✅ Sufficient memory available${NC}"
-    fi
+        warn "Enter a number from 1 to $#"
+    done
 }
 
-# Function to cleanup temporary swap
-cleanup_temp_swap() {
-    if [ -f /swapfile ]; then
-        read -p "Remove temporary swap file? [Y/n] " remove_swap
-        if [[ ! "$remove_swap" =~ ^[Nn]$ ]]; then
-            sudo swapoff /swapfile 2>/dev/null || true
-            sudo rm -f /swapfile
-            echo -e "${GREEN}✅ Temporary swap removed${NC}"
-        fi
-    fi
-}
-
-# Enhanced MySQL installation with low-memory handling
-install_mysql() {
-    echo -e "\n${YELLOW}Installing MySQL with memory optimization...${NC}"
-
-    # Check if MySQL is already installed
-    if command -v mysqld &>/dev/null; then
-        echo -e "${GREEN}✅ MySQL is already installed${NC}"
+# ----- running commands -----------------------------------------------------
+# Every change to the system goes through run, write_file or task.
+run() {
+    if [ "$DRY" = true ]; then
+        printf '  %s+' "$DIM"; printf ' %q' "$@"; printf '%s\n' "$NC"
         return 0
     fi
-
-    # Pre-configure MySQL to reduce memory usage during installation
-    echo -e "${BLUE}Configuring MySQL for low-memory installation...${NC}"
-
-    # Create temporary MySQL config for installation
-    sudo mkdir -p /etc/mysql/conf.d
-    cat << EOF | sudo tee /etc/mysql/conf.d/low-memory.cnf > /dev/null
-[mysqld]
-innodb_buffer_pool_size = 64M
-innodb_log_file_size = 32M
-innodb_log_buffer_size = 4M
-query_cache_size = 16M
-table_open_cache = 64
-sort_buffer_size = 512K
-net_buffer_length = 16K
-read_buffer_size = 256K
-read_rnd_buffer_size = 512K
-myisam_sort_buffer_size = 8M
-thread_stack = 256K
-tmp_table_size = 32M
-max_heap_table_size = 32M
-EOF
-
-    # Set DEBIAN_FRONTEND to avoid interactive prompts
-    export DEBIAN_FRONTEND=noninteractive
-
-    # Try installing MySQL with retries
-    local mysql_installed=false
-    local attempts=0
-    local max_attempts=3
-
-    while [ $attempts -lt $max_attempts ] && [ "$mysql_installed" = false ]; do
-        attempts=$((attempts + 1))
-        echo -e "${YELLOW}MySQL installation attempt $attempts/$max_attempts...${NC}"
-
-        # Clear any previous failed installations
-        if [ $attempts -gt 1 ]; then
-            echo "Cleaning up previous installation attempt..."
-            sudo apt-get purge -y mysql* >/dev/null 2>&1 || true
-            sudo apt-get autoremove -y >/dev/null 2>&1 || true
-            sudo rm -rf /var/lib/mysql >/dev/null 2>&1 || true
-        fi
-
-        # Install with memory-conscious approach
-        if sudo apt-get install -y mysql-server 2>/dev/null; then
-            mysql_installed=true
-            echo -e "${GREEN}✅ MySQL installed successfully${NC}"
-        else
-            echo -e "${RED}❌ MySQL installation attempt $attempts failed${NC}"
-
-            if [ $attempts -lt $max_attempts ]; then
-                echo -e "${YELLOW}Waiting 30 seconds before retry...${NC}"
-                sleep 30
-
-                # Try to free up memory
-                echo "Clearing system caches..."
-                sudo sync
-                echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
-            fi
-        fi
-    done
-
-    if [ "$mysql_installed" = false ]; then
-        echo -e "${RED}❌ Failed to install MySQL after $max_attempts attempts${NC}"
-        echo -e "${YELLOW}💡 Alternative options:${NC}"
-        echo "   • Try installing MariaDB instead: sudo apt install mariadb-server"
-        echo "   • Skip MySQL for now and install it later manually"
-        echo "   • Increase server memory or add permanent swap"
-
-        read -p "Continue without MySQL? [y/N] " skip_mysql
-        if [[ "$skip_mysql" =~ ^[Yy]$ ]]; then
-            echo -e "${YELLOW}⚠️  Skipping MySQL installation${NC}"
-            return 0
-        else
-            return 1
-        fi
-    fi
-
-    # Start and enable MySQL
-    echo "Starting MySQL service..."
-    if sudo systemctl enable mysql && sudo systemctl start mysql; then
-        echo -e "${GREEN}✅ MySQL service started successfully${NC}"
-
-        # Wait for MySQL to be ready
-        echo "Waiting for MySQL to be ready..."
-        local wait_count=0
-        while ! sudo mysqladmin ping >/dev/null 2>&1 && [ $wait_count -lt 30 ]; do
-            sleep 2
-            wait_count=$((wait_count + 1))
-            echo -n "."
-        done
-        echo ""
-
-        if sudo mysqladmin ping >/dev/null 2>&1; then
-            echo -e "${GREEN}✅ MySQL is ready${NC}"
-
-            # Prompt for MySQL root password
-            echo -e "\n${YELLOW}Setting up MySQL security...${NC}"
-            read -s -p "Enter a password for MySQL root user (or press Enter to skip): " db_root_pass
-            echo ""
-
-            if [ -n "$db_root_pass" ]; then
-                # Set MySQL root password
-                if sudo mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$db_root_pass'; FLUSH PRIVILEGES;" 2>/dev/null; then
-                    echo -e "${GREEN}✅ MySQL root password set successfully${NC}"
-
-                    read -p "Run MySQL secure installation? [Y/n] " run_secure
-                    if [[ ! "$run_secure" =~ ^[Nn]$ ]]; then
-                        echo -e "${YELLOW}Running MySQL secure installation...${NC}"
-                        sudo mysql_secure_installation
-                    fi
-                else
-                    echo -e "${YELLOW}⚠️  Could not set MySQL root password automatically${NC}"
-                    echo -e "${BLUE}You can set it manually later with: sudo mysql_secure_installation${NC}"
-                fi
-            else
-                echo -e "${YELLOW}No password set for MySQL root user${NC}"
-                echo -e "${BLUE}You can set it later with: sudo mysql_secure_installation${NC}"
-            fi
-        else
-            echo -e "${YELLOW}⚠️  MySQL started but not responding to ping${NC}"
-        fi
-    else
-        echo -e "${YELLOW}⚠️  MySQL installed but failed to start automatically${NC}"
-        echo -e "${BLUE}You can start it manually later with: sudo systemctl start mysql${NC}"
-    fi
-
-    # Clean up temporary config
-    sudo rm -f /etc/mysql/conf.d/low-memory.cnf
-
-    return 0
+    "$@"
 }
 
-# Enhanced MariaDB installation with memory optimization
-install_mariadb() {
-    echo -e "\n${YELLOW}Installing MariaDB with memory optimization...${NC}"
-
-    # Check if MariaDB/MySQL is already installed
-    if command -v mysqld &>/dev/null || command -v mariadbd &>/dev/null; then
-        echo -e "${GREEN}✅ MariaDB/MySQL is already installed${NC}"
+# write_file path [mode] < content   (atomic; keeps the old file on failure)
+write_file() {
+    local path=$1 mode=${2:-644} tmp
+    if [ "$DRY" = true ]; then
+        printf '  %s+ write %s%s\n' "$DIM" "$path" "$NC"
+        sed 's/^/    | /'
         return 0
     fi
-
-    # Pre-configure MariaDB to reduce memory usage during installation
-    echo -e "${BLUE}Configuring MariaDB for low-memory installation...${NC}"
-
-    # Create temporary MariaDB config for installation
-    sudo mkdir -p /etc/mysql/conf.d
-    cat << EOF | sudo tee /etc/mysql/conf.d/low-memory.cnf > /dev/null
-[mysqld]
-innodb_buffer_pool_size = 64M
-innodb_log_file_size = 32M
-innodb_log_buffer_size = 4M
-table_open_cache = 64
-sort_buffer_size = 512K
-net_buffer_length = 16K
-read_buffer_size = 256K
-read_rnd_buffer_size = 512K
-myisam_sort_buffer_size = 8M
-thread_stack = 256K
-tmp_table_size = 32M
-max_heap_table_size = 32M
-key_buffer_size = 16M
-max_allowed_packet = 16M
-thread_cache_size = 8
-query_cache_limit = 1M
-query_cache_size = 16M
-EOF
-
-    # Set DEBIAN_FRONTEND to avoid interactive prompts
-    export DEBIAN_FRONTEND=noninteractive
-
-    # Try installing MariaDB with retries
-    local mariadb_installed=false
-    local attempts=0
-    local max_attempts=3
-
-    while [ $attempts -lt $max_attempts ] && [ "$mariadb_installed" = false ]; do
-        attempts=$((attempts + 1))
-        echo -e "${YELLOW}MariaDB installation attempt $attempts/$max_attempts...${NC}"
-
-        # Clear any previous failed installations
-        if [ $attempts -gt 1 ]; then
-            echo "Cleaning up previous installation attempt..."
-            sudo apt-get purge -y mariadb* mysql* >/dev/null 2>&1 || true
-            sudo apt-get autoremove -y >/dev/null 2>&1 || true
-            sudo rm -rf /var/lib/mysql >/dev/null 2>&1 || true
-
-            # Wait and clear caches between attempts
-            sleep 10
-            sudo sync
-            echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
-        fi
-
-        # Install with memory-conscious approach
-        echo "Installing MariaDB server..."
-        if sudo apt-get install -y mariadb-server mariadb-client 2>/dev/null; then
-            mariadb_installed=true
-            echo -e "${GREEN}✅ MariaDB installed successfully${NC}"
-        else
-            echo -e "${RED}❌ MariaDB installation attempt $attempts failed${NC}"
-
-            if [ $attempts -lt $max_attempts ]; then
-                echo -e "${YELLOW}Waiting 30 seconds before retry...${NC}"
-                sleep 30
-            fi
-        fi
-    done
-
-    if [ "$mariadb_installed" = false ]; then
-        echo -e "${RED}❌ Failed to install MariaDB after $max_attempts attempts${NC}"
-        echo -e "\n${YELLOW}💡 Alternative options:${NC}"
-        echo "   1. Try installing MySQL instead"
-        echo "   2. Skip database installation for now"
-        echo "   3. Increase server memory or add permanent swap"
-        echo "   4. Use SQLite for Laravel projects (no database server needed)"
-
-        read -p "Continue without MariaDB? [y/N] " skip_mariadb
-        if [[ "$skip_mariadb" =~ ^[Yy]$ ]]; then
-            echo -e "${YELLOW}⚠️  Skipping MariaDB installation${NC}"
-            # Clean up temporary config
-            sudo rm -f /etc/mysql/conf.d/low-memory.cnf
-            return 0
-        else
-            return 1
-        fi
-    fi
-
-    # Start and enable MariaDB
-    echo "Starting MariaDB service..."
-    local service_name="mariadb"
-
-    # Check which service name is available (mariadb or mysql)
-    if ! systemctl list-unit-files | grep -q "mariadb.service"; then
-        if systemctl list-unit-files | grep -q "mysql.service"; then
-            service_name="mysql"
-        fi
-    fi
-
-    if sudo systemctl enable "$service_name" && sudo systemctl start "$service_name"; then
-        echo -e "${GREEN}✅ MariaDB service started successfully${NC}"
-
-        # Wait for MariaDB to be ready
-        echo "Waiting for MariaDB to be ready..."
-        local wait_count=0
-        while ! sudo mysqladmin ping >/dev/null 2>&1 && [ $wait_count -lt 30 ]; do
-            sleep 2
-            wait_count=$((wait_count + 1))
-            echo -n "."
-        done
-        echo ""
-
-        if sudo mysqladmin ping >/dev/null 2>&1; then
-            echo -e "${GREEN}✅ MariaDB is ready${NC}"
-
-            # Prompt for MariaDB root password
-            echo -e "\n${YELLOW}Setting up MariaDB security...${NC}"
-            read -s -p "Enter a password for MariaDB root user (or press Enter to skip): " db_root_pass
-            echo ""
-
-            if [ -n "$db_root_pass" ]; then
-                # Set MariaDB root password
-                if sudo mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '$db_root_pass'; FLUSH PRIVILEGES;" 2>/dev/null; then
-                    echo -e "${GREEN}✅ MariaDB root password set successfully${NC}"
-
-                    read -p "Run MariaDB secure installation? [Y/n] " run_secure
-                    if [[ ! "$run_secure" =~ ^[Nn]$ ]]; then
-                        echo -e "${YELLOW}Running MariaDB secure installation...${NC}"
-                        sudo mysql_secure_installation
-                    fi
-                else
-                    echo -e "${YELLOW}⚠️  Could not set MariaDB root password automatically${NC}"
-                    echo -e "${BLUE}You can set it manually later with: sudo mysql_secure_installation${NC}"
-                fi
-            else
-                echo -e "${YELLOW}No password set for MariaDB root user${NC}"
-                echo -e "${BLUE}You can set it later with: sudo mysql_secure_installation${NC}"
-            fi
-        else
-            echo -e "${YELLOW}⚠️  MariaDB started but not responding to ping${NC}"
-        fi
-    else
-        echo -e "${YELLOW}⚠️  MariaDB installed but failed to start automatically${NC}"
-        echo -e "${BLUE}You can start it manually later with: sudo systemctl start $service_name${NC}"
-    fi
-
-    # Clean up temporary config
-    sudo rm -f /etc/mysql/conf.d/low-memory.cnf
-
-    # Display MariaDB version and useful information
-    echo -e "\n${BLUE}💡 MariaDB Information:${NC}"
-    local mariadb_version=$(mysqld --version 2>/dev/null | grep -oP 'Ver \K[0-9]+\.[0-9]+\.[0-9]+' || echo "unknown")
-    echo -e "  • Version: $mariadb_version"
-    echo -e "  • Service: $service_name"
-    echo -e "  • Configuration: /etc/mysql/"
-    echo -e "  • Data Directory: /var/lib/mysql/"
-    echo -e "  • Default Port: 3306"
-
-    echo -e "\n${GREEN}✅ MariaDB advantages over MySQL:${NC}"
-    echo -e "  • Better performance on small servers"
-    echo -e "  • Lower memory usage"
-    echo -e "  • Faster query processing"
-    echo -e "  • Drop-in replacement for MySQL"
-    echo -e "  • Same commands and compatibility"
-
-    return 0
+    mkdir -p "$(dirname "$path")" || return 1
+    tmp=$(mktemp "$path.XXXXXX") || return 1
+    if cat > "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$path"; then return 0; fi
+    rm -f "$tmp"
+    return 1
 }
 
-# Database selection and installation
+start_log() {
+    [ "$DRY" = true ] && return 0
+    mkdir -p "$LOG_DIR" 2>/dev/null || return 0
+    LOG_FILE="$LOG_DIR/site-manager.log"
+    if ! { : >> "$LOG_FILE"; } 2>/dev/null; then LOG_FILE=/dev/null; return 0; fi
+    chmod 600 "$LOG_FILE"
+    printf '\n===== %s  site-manager %s  %s\n' "$(date '+%F %T')" "$VERSION" "${1:-}" >> "$LOG_FILE"
+}
+
+# task "Message" command...   Output goes to the log; on failure its end is shown.
+task() {
+    local msg=$1 pid rc before=0 frames='|/-\' i=0
+    shift
+    if [ "$DRY" = true ]; then say "$msg"; "$@"; return; fi
+    [ -f "$LOG_FILE" ] && before=$(wc -l < "$LOG_FILE")
+    printf -- '--- %s\n' "$msg" >> "$LOG_FILE"
+    if [ -t 1 ]; then
+        ( "$@" ) >> "$LOG_FILE" 2>&1 < /dev/null &
+        pid=$!
+        trap 'kill "$pid" 2>/dev/null; printf "\n"; exit 130' INT
+        while kill -0 "$pid" 2>/dev/null; do
+            printf '\r  %s %s' "${frames:i++%4:1}" "$msg"
+            sleep 0.2
+        done
+        wait "$pid"; rc=$?
+        trap - INT
+        printf '\r\033[K'
+    else
+        ( "$@" ) >> "$LOG_FILE" 2>&1 < /dev/null
+        rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then ok "$msg"; return 0; fi
+    err "$msg (failed)"
+    if [ -f "$LOG_FILE" ]; then
+        tail -n "+$((before + 2))" "$LOG_FILE" | tail -n 12 | sed "s/^/    ${DIM}| /;s/\$/${NC}/" >&2
+        hint "Full log: $LOG_FILE" >&2
+    fi
+    return "$rc"
+}
+
+# ----- key=value files ------------------------------------------------------
+kv_get() {
+    [ -f "$1" ] || return 0
+    awk -v k="$2=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$1"
+}
+
+kv_set() {
+    local file=$1 key=$2 value=$3
+    { [ -f "$file" ] && awk -v k="$key=" 'index($0, k) != 1' "$file"; printf '%s=%s\n' "$key" "$value"; } |
+        write_file "$file" 644
+}
+
+conf()     { kv_get "$CONFIG_FILE" "$1"; }
+conf_set() { kv_set "$CONFIG_FILE" "$1" "$2"; }
+
+version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2" ]; }
+
+# ---------------------------------------------------------------------------
+# system: environment, users, services, packages, memory, firewall
+# ---------------------------------------------------------------------------
+os_release() { ( . /etc/os-release 2>/dev/null; eval "printf '%s' \"\${$1:-}\"" ); }
+
+# Derivatives such as Mint report their own codename; repositories need the base one.
+os_codename() {
+    local name
+    for name in UBUNTU_CODENAME DEBIAN_CODENAME VERSION_CODENAME; do
+        name=$(os_release "$name")
+        [ -n "$name" ] && { echo "$name"; return; }
+    done
+}
+
+is_wsl() { grep -qi microsoft /proc/version 2>/dev/null; }
+has_systemd() { [ -d /run/systemd/system ]; }
+
+guess_env() {
+    if is_wsl; then echo local
+    elif systemd_graphical; then echo local
+    else echo server; fi
+}
+systemd_graphical() { [ "$(systemctl get-default 2>/dev/null)" = graphical.target ]; }
+
+# "server" (VPS, cloud) or "local" (your own machine)
+env_mode() { local e; e=$(conf environment); echo "${e:-$(guess_env)}"; }
+is_server() { [ "$(env_mode)" = server ]; }
+
+# The normal user who owns site files and runs composer, npm and git.
+owner_user() {
+    local u
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then echo "$SUDO_USER"; return; fi
+    u=$(conf site_user)
+    if [ -n "$u" ] && id "$u" >/dev/null 2>&1; then echo "$u"; return; fi
+    id -un
+}
+user_home() { getent passwd "$1" 2>/dev/null | cut -d: -f6; }
+
+# as_user DIR command...   Works without sudo being installed.
+as_user() {
+    local dir=$1 user home
+    shift
+    user=$(owner_user); home=$(user_home "$user")
+    run runuser -u "$user" -- env HOME="${home:-/}" USER="$user" LOGNAME="$user" PATH="$PATH" \
+        COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_NO_INTERACTION=1 GIT_TERMINAL_PROMPT=0 \
+        GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=accept-new" \
+        bash -c 'cd "$1" && shift && exec "$@"' _ "$dir" "$@"
+}
+
+# ----- services -------------------------------------------------------------
+svc() {
+    local action=$1 name=$2
+    if has_systemd; then
+        case "$action" in
+            start)  run systemctl enable --now "$name" ;;
+            reload) run systemctl reload-or-restart "$name" ;;
+            *)      run systemctl "$action" "$name" ;;
+        esac
+    else
+        if [ "$action" = reload ] && ! service "$name" status >/dev/null 2>&1; then action=start; fi
+        run service "$name" "$action"
+    fi
+}
+svc_active() {
+    if has_systemd; then systemctl is-active --quiet "$1"; else service "$1" status >/dev/null 2>&1; fi
+}
+
+# ----- packages -------------------------------------------------------------
+# New cloud servers run their own updates at first boot, so wait for the lock.
+apt_get() {
+    run env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a LC_ALL=C apt-get \
+        -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef \
+        -o Dpkg::Options::=--force-confold "$@"
+}
+# Download first. Mirrors briefly lose packages while they update (404), which
+# a fresh package list fixes; install errors are not repeated.
+apt_install() {
+    local try
+    if [ "$DRY" = false ]; then
+        for try in 1 2 3; do
+            apt_get install -y --no-install-recommends --download-only "$@" && break
+            [ "$try" -lt 3 ] || return 1
+            echo "Download failed; refreshing package lists and trying again"
+            sleep $((try * 15))
+            apt_update
+        done
+    fi
+    apt_get install -y --no-install-recommends "$@"
+}
+apt_update() {
+    local try
+    for try in 1 2 3; do
+        apt_get update && return 0
+        [ "$try" -lt 3 ] && sleep 10
+    done
+    return 1
+}
+apt_has() {
+    local out
+    out=$(LC_ALL=C apt-cache policy "$1" 2>/dev/null)
+    [[ "$out" == *"Candidate: "* && "$out" != *"Candidate: (none)"* ]]
+}
+need_tool() { # need_tool command [package]
+    have "$1" || task "Install ${2:-$1}" apt_install "${2:-$1}"
+}
+finish_interrupted_installs() {
+    run dpkg --configure -a --force-confdef --force-confold && apt_get install -f -y
+}
+
+# ----- memory ---------------------------------------------------------------
+mem_mb()  { awk '/^MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0; }
+swap_mb() { awk '/^SwapTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0; }
+needs_swap() { [ "$(mem_mb)" -lt 1900 ] && [ "$(swap_mb)" -lt 900 ] && [ ! -e /swapfile ]; }
+
+create_swap() {
+    if run dd if=/dev/zero of=/swapfile bs=1M count=1024 && run chmod 600 /swapfile &&
+        run mkswap /swapfile && run swapon /swapfile; then
+        [ "$DRY" = true ] || grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        return 0
+    fi
+    run rm -f /swapfile   # some container-based VPS plans do not allow swap
+    return 1
+}
+
+# ----- firewall -------------------------------------------------------------
+# Ports sshd really uses, so enabling the firewall cannot cut off this login.
+ssh_ports() {
+    {
+        sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'
+        ss -ltnpH 2>/dev/null | awk '/"sshd"/ && $4 !~ /^(127\.|\[::1\])/ {n = split($4, a, ":"); print a[n]}'
+        [ -n "${SSH_CONNECTION:-}" ] && echo "${SSH_CONNECTION##* }"
+    } | grep -E '^[0-9]+$' | sort -un
+}
+
+setup_firewall() {
+    local port ports
+    apt_install ufw || return 1
+    ports=$(ssh_ports)
+    if [ -z "$ports" ] && is_server; then ports=22; fi
+    for port in $ports; do run ufw allow "$port/tcp" || return 1; done
+    run ufw allow 80/tcp && run ufw allow 443/tcp && run ufw --force enable
+}
+
+# ---------------------------------------------------------------------------
+# stack: nginx, PHP, database, Node.js, Composer, and the setup command
+# ---------------------------------------------------------------------------
+PHP_VERSIONS="8.4 8.5 8.6 8.3 8.2 8.1"   # first available one is the default
+
+install_nginx() {
+    have nginx || apt_install nginx
+    local rc=$?
+    # The stock site listens on IPv6, which fails where IPv6 is switched off.
+    if [ ! -e /proc/net/if_inet6 ] && [ -f "$NGINX_DIR/sites-available/default" ]; then
+        run sed -i 's/^\([[:space:]]*\)listen \[::\]/\1# listen [::]/' "$NGINX_DIR/sites-available/default"
+        run dpkg --configure -a; rc=$?
+    fi
+    [ "$rc" -eq 0 ] || return "$rc"
+    if [ "$DRY" = false ] && ! grep -q sites-enabled "$NGINX_DIR/nginx.conf"; then
+        echo "include $NGINX_DIR/sites-enabled/*;" | write_file "$NGINX_DIR/conf.d/site-manager.conf" || return 1
+    fi
+    run mkdir -p "$NGINX_DIR/sites-available" "$NGINX_DIR/sites-enabled" "$ACME_DIR" || return 1
+    run nginx -t && svc start nginx
+}
+
+stop_apache() {
+    if has_systemd; then run systemctl disable --now apache2; else run service apache2 stop; fi
+}
+
+# ----- PHP ------------------------------------------------------------------
+php_available() { local v; for v in $PHP_VERSIONS; do apt_has "php$v-fpm" && echo "$v"; done; }
+php_installed() {
+    local f
+    for f in /etc/php/*/fpm; do [ -d "$f" ] && basename "$(dirname "$f")"; done | sort -V
+}
+php_default() {
+    local v
+    v=$(conf php_version)
+    if [ -n "$v" ] && php_installed | grep -qx "$v"; then echo "$v"; return; fi
+    v=$(php_installed | tail -n 1)
+    echo "${v:-8.4}"
+}
+
+add_php_repo() {
+    local code list=/etc/apt/sources.list.d/php.list key=/usr/share/keyrings/site-manager-php.gpg
+    # A distribution ships one version; several means a PHP repository is set up.
+    [ "$(php_available | wc -l)" -ge 2 ] && return 0
+    code=$(os_codename)
+    if ! curl -fsSL -m 30 -o /dev/null "https://packages.sury.org/php/dists/$code/Release"; then
+        echo "No PHP repository for '$code'; using the distribution's own PHP"
+        return 0
+    fi
+    run curl -fsSL -m 60 -o "$key" https://packages.sury.org/php/apt.gpg || return 1
+    run chmod 644 "$key"
+    echo "deb [signed-by=$key] https://packages.sury.org/php/ $code main" | write_file "$list" || return 1
+    if ! apt_update; then run rm -f "$list"; apt_update; return 1; fi
+}
+
+install_php() {
+    local v=$1 ext packages=()
+    for ext in fpm cli common mysql sqlite3 xml curl mbstring zip bcmath intl gd; do packages+=("php$v-$ext"); done
+    apt_install "${packages[@]}" || return 1
+    # Optional, and not shipped for every version (opcache is built in from 8.5).
+    for ext in opcache soap imap redis; do
+        if apt_has "php$v-$ext"; then apt_install "php$v-$ext" || echo "Optional extension $ext not installed"; fi
+    done
+    printf 'upload_max_filesize = 64M\npost_max_size = 64M\n' |
+        write_file "/etc/php/$v/fpm/conf.d/99-site-manager.ini" || return 1
+    svc start "php$v-fpm" && svc reload "php$v-fpm"
+}
+
+# ----- database -------------------------------------------------------------
+db_server() { command -v mariadbd || command -v mysqld; }
+db_tool() { # db_tool client|dump|admin
+    local maria=mariadb my=mysql
+    [ "$1" = client ] || { maria="mariadb-$1"; my="mysql$1"; }
+    if have "$maria"; then echo "$maria"; else echo "$my"; fi
+}
+
 install_database() {
-    echo -e "\n${YELLOW}Database Selection${NC}"
-    echo -e "${BLUE}Choose your database server:${NC}"
-    echo ""
-
-    # Check if any database is already installed
-    local has_mysql=false
-    local has_mariadb=false
-
-    if command -v mysqld &>/dev/null; then
-        # Check if it's MySQL or MariaDB
-        local db_version=$(mysqld --version 2>/dev/null)
-        if echo "$db_version" | grep -qi "mariadb"; then
-            has_mariadb=true
-            echo -e "${GREEN}✅ MariaDB is already installed${NC}"
-        else
-            has_mysql=true
-            echo -e "${GREEN}✅ MySQL is already installed${NC}"
-        fi
-
-        echo -e "${BLUE}Current installation: $(mysqld --version 2>/dev/null)${NC}"
-        read -p "Skip database installation? [Y/n] " skip_db
-        if [[ ! "$skip_db" =~ ^[Nn]$ ]]; then
-            echo -e "${GREEN}✅ Using existing database installation${NC}"
-            return 0
-        fi
+    local kind=$1 i package=mariadb-server
+    [ "$kind" = mysql ] && package=mysql-server
+    # Left behind by site-manager 3; it holds settings that stop MySQL 8 starting.
+    run rm -f /etc/mysql/conf.d/low-memory.cnf
+    if [ "$(mem_mb)" -lt 1900 ]; then
+        printf '[mysqld]\ninnodb_buffer_pool_size = 64M\nperformance_schema = OFF\nmax_connections = 60\n' |
+            write_file /etc/mysql/conf.d/site-manager-low-memory.cnf || return 1
     fi
-
-    echo -e "${GREEN}1) MariaDB${NC} ${YELLOW}(Recommended)${NC} - Better performance & memory usage"
-    echo -e "   ${BLUE}What you get:${NC}"
-    echo -e "   • Optimized for smaller servers and VPS"
-    echo -e "   • Lower memory footprint (important for DigitalOcean droplets)"
-    echo -e "   • Faster query processing and better caching"
-    echo -e "   • 100% compatible with MySQL (same commands, same syntax)"
-    echo -e "   • Used by major platforms: Wikipedia, Google, Facebook"
-    echo -e "   • Better for WordPress, Laravel, and most PHP applications"
-    echo ""
-
-    echo -e "${GREEN}2) MySQL${NC} - Traditional choice"
-    echo -e "   ${BLUE}What you get:${NC}"
-    echo -e "   • Industry standard database"
-    echo -e "   • Wider community support and documentation"
-    echo -e "   • Oracle backing and enterprise features"
-    echo -e "   • Better for enterprise applications"
-    echo ""
-
-    echo -e "${GREEN}3) Skip Database${NC} - Install later or use SQLite"
-    echo -e "   ${BLUE}What this means:${NC}"
-    echo -e "   • Laravel projects can use SQLite (file-based database)"
-    echo -e "   • You can install a database server later manually"
-    echo -e "   • Some PHP applications might not work without a database server"
-    echo ""
-
-    local default_choice=1
-    echo -e "${YELLOW}💡 For DigitalOcean droplets and most web projects, MariaDB is recommended${NC}"
-
-    while true; do
-        read -p "Select database server [1-3] (default: 1): " db_choice
-        db_choice=${db_choice:-$default_choice}
-
-        case $db_choice in
-            1)
-                echo -e "\n${BLUE}Selected: MariaDB${NC}"
-                install_mariadb
-                return $?
-                ;;
-            2)
-                echo -e "\n${BLUE}Selected: MySQL${NC}"
-                install_mysql
-                return $?
-                ;;
-            3)
-                echo -e "\n${BLUE}Selected: Skip Database Installation${NC}"
-                echo -e "${YELLOW}⚠️  No database server will be installed${NC}"
-                echo -e "${BLUE}💡 You can install one later with:${NC}"
-                echo -e "   • MariaDB: sudo apt install mariadb-server"
-                echo -e "   • MySQL: sudo apt install mysql-server"
-                echo -e "   • Or re-run: sudo site-manager setup"
-                return 0
-                ;;
-            *)
-                echo -e "${RED}❌ Invalid choice. Please select 1, 2, or 3${NC}"
-                continue
-                ;;
-        esac
-    done
-}
-
-# Enhanced Node.js installation with version selection and multiple fallback methods
-install_nodejs() {
-    echo -e "\n${YELLOW}Node.js Installation${NC}"
-
-    if command -v node &>/dev/null; then
-        local current_version=$(node -v 2>/dev/null)
-        echo -e "${GREEN}✅ Node.js is already installed: $current_version${NC}"
-        read -p "Skip Node.js installation? [Y/n] " skip_nodejs
-        if [[ ! "$skip_nodejs" =~ ^[Nn]$ ]]; then
-            echo -e "${GREEN}✅ Using existing Node.js installation${NC}"
-            return 0
-        fi
-    fi
-
-    # Node.js version selection
-    echo -e "${BLUE}Choose Node.js version to install:${NC}"
-    echo ""
-    echo -e "${GREEN}1) Node.js 20 LTS${NC} ${YELLOW}(Recommended)${NC} - Current Long Term Support"
-    echo -e "   ${BLUE}What you get:${NC}"
-    echo -e "   • Stable and well-tested release"
-    echo -e "   • Best for production applications"
-    echo -e "   • Extended support until April 2026"
-    echo -e "   • Compatible with most npm packages"
-    echo ""
-
-    echo -e "${GREEN}2) Node.js 22${NC} - Current Active Release"
-    echo -e "   ${BLUE}What you get:${NC}"
-    echo -e "   • Latest features and improvements"
-    echo -e "   • Better performance"
-    echo -e "   • Good for development and testing"
-    echo ""
-
-    echo -e "${GREEN}3) Node.js 18 LTS${NC} - Previous LTS"
-    echo -e "   ${BLUE}What you get:${NC}"
-    echo -e "   • Stable and mature"
-    echo -e "   • Good compatibility with older projects"
-    echo -e "   • Supported until April 2025"
-    echo ""
-
-    echo -e "${GREEN}4) System Package${NC} - Use distribution default"
-    echo -e "   ${BLUE}What you get:${NC}"
-    echo -e "   • Quick installation via apt"
-    echo -e "   • May be older version"
-    echo -e "   • Good for basic needs"
-    echo ""
-
-    local default_choice=1
-    echo -e "${YELLOW}💡 For most projects and DigitalOcean droplets, Node.js 20 LTS is recommended${NC}"
-
-    local node_version=""
-    local node_major=""
-
-    while true; do
-        read -p "Select Node.js version [1-4] (default: 1): " version_choice
-        version_choice=${version_choice:-$default_choice}
-
-        case $version_choice in
-            1)
-                echo -e "\n${BLUE}Selected: Node.js 20 LTS${NC}"
-                node_version="20"
-                node_major="20"
-                break
-                ;;
-            2)
-                echo -e "\n${BLUE}Selected: Node.js 22${NC}"
-                node_version="22"
-                node_major="22"
-                break
-                ;;
-            3)
-                echo -e "\n${BLUE}Selected: Node.js 18 LTS${NC}"
-                node_version="18"
-                node_major="18"
-                break
-                ;;
-            4)
-                echo -e "\n${BLUE}Selected: System Package${NC}"
-                node_version="system"
-                break
-                ;;
-            *)
-                echo -e "${RED}❌ Invalid choice. Please select 1, 2, 3, or 4${NC}"
-                continue
-                ;;
-        esac
-    done
-
-    # Install Node.js based on selection
-    local nodejs_installed=false
-    local install_attempts=0
-    local max_install_attempts=4
-
-    while [ $install_attempts -lt $max_install_attempts ] && [ "$nodejs_installed" = false ]; do
-        install_attempts=$((install_attempts + 1))
-        echo -e "\n${YELLOW}Node.js installation attempt $install_attempts/$max_install_attempts...${NC}"
-
-        case $install_attempts in
-            1)
-                # Method 1: NodeSource repository (for specific versions)
-                if [ "$node_version" != "system" ]; then
-                    echo "Installing Node.js $node_version via NodeSource repository..."
-                    local setup_url="https://deb.nodesource.com/setup_${node_major}.x"
-
-                    if timeout 60 curl -fsSL "$setup_url" 2>/dev/null | sudo -E bash - >/dev/null 2>&1; then
-                        if sudo apt-get install -y nodejs 2>/dev/null; then
-                            nodejs_installed=true
-                            echo -e "${GREEN}✅ Node.js $node_version installed via NodeSource repository${NC}"
-                        fi
-                    fi
-                else
-                    # System package installation
-                    echo "Installing Node.js via system package manager..."
-                    if sudo apt-get install -y nodejs npm 2>/dev/null; then
-                        nodejs_installed=true
-                        echo -e "${GREEN}✅ Node.js installed via system package manager${NC}"
-                    fi
-                fi
-                ;;
-            2)
-                # Method 2: Alternative repository setup (retry with different approach)
-                if [ "$node_version" != "system" ]; then
-                    echo "Trying alternative NodeSource setup..."
-
-                    # Clean previous attempts
-                    sudo rm -f /etc/apt/sources.list.d/nodesource.list 2>/dev/null
-                    sudo apt-get update >/dev/null 2>&1
-
-                    # Manual repository setup
-                    if curl -fsSL https://deb.nodesource.com/gpgkey/nodesource.gpg.key 2>/dev/null | sudo apt-key add - >/dev/null 2>&1; then
-                        echo "deb https://deb.nodesource.com/node_${node_major}.x $(lsb_release -sc) main" | sudo tee /etc/apt/sources.list.d/nodesource.list > /dev/null
-                        if sudo apt-get update >/dev/null 2>&1 && sudo apt-get install -y nodejs 2>/dev/null; then
-                            nodejs_installed=true
-                            echo -e "${GREEN}✅ Node.js $node_version installed via manual repository setup${NC}"
-                        fi
-                    fi
-                else
-                    # Retry system packages with npm separately
-                    echo "Retrying system packages with separate npm installation..."
-                    if sudo apt-get install -y nodejs 2>/dev/null && sudo apt-get install -y npm 2>/dev/null; then
-                        nodejs_installed=true
-                        echo -e "${GREEN}✅ Node.js installed via system packages (separate install)${NC}"
-                    fi
-                fi
-                ;;
-            3)
-                # Method 3: Snap package (if available)
-                if command -v snap &>/dev/null; then
-                    echo "Trying Snap package installation..."
-                    local snap_channel="latest/stable"
-
-                    # Use specific channel for LTS versions
-                    if [ "$node_version" = "20" ]; then
-                        snap_channel="20/stable"
-                    elif [ "$node_version" = "18" ]; then
-                        snap_channel="18/stable"
-                    fi
-
-                    if sudo snap install node --classic --channel="$snap_channel" 2>/dev/null; then
-                        nodejs_installed=true
-                        echo -e "${GREEN}✅ Node.js installed via Snap${NC}"
-                    fi
-                else
-                    echo "Snap not available, trying manual installation..."
-                    # Method 3b: Manual binary installation
-                    install_nodejs_manual "$node_version"
-                    if [ $? -eq 0 ]; then
-                        nodejs_installed=true
-                    fi
-                fi
-                ;;
-            4)
-                # Method 4: Manual binary installation as final fallback
-                echo "Trying manual binary installation..."
-                install_nodejs_manual "$node_version"
-                if [ $? -eq 0 ]; then
-                    nodejs_installed=true
-                fi
-                ;;
-        esac
-
-        # Check installation success and version
-        if [ "$nodejs_installed" = true ]; then
-            if command -v node &>/dev/null; then
-                local installed_version=$(node -v 2>/dev/null)
-                echo -e "${GREEN}✅ Node.js installation verified: $installed_version${NC}"
-
-                # Check npm availability
-                if command -v npm &>/dev/null; then
-                    local npm_version=$(npm -v 2>/dev/null)
-                    echo -e "${GREEN}✅ npm is available: v$npm_version${NC}"
-                else
-                    echo -e "${YELLOW}⚠️  npm not found, installing separately...${NC}"
-                    if sudo apt-get install -y npm 2>/dev/null || curl -L https://www.npmjs.com/install.sh 2>/dev/null | sudo sh; then
-                        echo -e "${GREEN}✅ npm installed successfully${NC}"
-                    else
-                        echo -e "${YELLOW}⚠️  npm installation failed, you may need to install it manually${NC}"
-                    fi
-                fi
-                break
-            else
-                echo -e "${YELLOW}⚠️  Node.js installation reported success but command not found${NC}"
-                nodejs_installed=false
-            fi
-        fi
-
-        if [ "$nodejs_installed" = false ] && [ $install_attempts -lt $max_install_attempts ]; then
-            echo "Waiting 10 seconds before next attempt..."
-            sleep 10
-        fi
-    done
-
-    if [ "$nodejs_installed" = false ]; then
-        echo -e "${RED}❌ Failed to install Node.js after $max_install_attempts attempts${NC}"
-        echo -e "\n${YELLOW}💡 Manual installation options:${NC}"
-        echo "   • Visit: https://nodejs.org/en/download/"
-        echo "   • Use Node Version Manager: curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.5/install.sh | bash"
-        echo "   • Try: sudo apt update && sudo apt install nodejs npm"
-        echo "   • Download binary: https://nodejs.org/dist/latest/node-*-linux-x64.tar.xz"
-
-        read -p "Continue without Node.js? [y/N] " skip_nodejs
-        if [[ "$skip_nodejs" =~ ^[Yy]$ ]]; then
-            echo -e "${YELLOW}⚠️  Skipping Node.js installation${NC}"
-            return 0
-        else
+    if ! apt_install "$package"; then
+        # Existing data in /var/lib/mysql is never removed.
+        echo "Retrying after finishing interrupted package configuration"
+        sleep 5
+        finish_interrupted_installs
+        if ! apt_install "$package"; then
+            tail -n 20 /var/log/mysql/error.log 2>/dev/null
+            # A half-installed package makes every later apt install fail.
+            # "remove" (not purge) leaves the data in /var/lib/mysql alone.
+            echo "Removing the half-installed $package packages; data is kept"
+            apt_get remove -y "^$package.*"
             return 1
         fi
     fi
-
-    # Final verification and PATH setup
-    if command -v node &>/dev/null; then
-        local final_version=$(node -v 2>/dev/null)
-        local final_npm_version=$(npm -v 2>/dev/null || echo "not found")
-
-        echo -e "\n${BLUE}💡 Node.js Installation Summary:${NC}"
-        echo -e "  • Node.js: $final_version"
-        echo -e "  • npm: $final_npm_version"
-        echo -e "  • Installation location: $(which node)"
-
-        # Check if global npm packages directory is in PATH
-        local npm_global_path
-        if command -v npm &>/dev/null; then
-            npm_global_path=$(npm config get prefix 2>/dev/null)/bin
-            if [ -n "$npm_global_path" ] && ! echo "$PATH" | grep -q "$npm_global_path"; then
-                echo -e "\n${YELLOW}⚠️  Global npm packages directory not in PATH${NC}"
-                echo -e "${BLUE}💡 Add this to your shell config: export PATH=\"\$PATH:$npm_global_path\"${NC}"
-            fi
-        fi
-
-        echo -e "\n${GREEN}✅ Node.js installation completed successfully!${NC}"
-        return 0
-    else
-        echo -e "${RED}❌ Node.js installation verification failed${NC}"
-        return 1
-    fi
+    svc start "$([ "$kind" = mysql ] && echo mysql || echo mariadb)" || return 1
+    # systemd opens this folder to everyone; without it (some WSL setups and
+    # containers) MySQL leaves it private and sites cannot reach the socket.
+    if ! has_systemd && [ -d /run/mysqld ]; then run chmod 755 /run/mysqld || return 1; fi
+    [ "$DRY" = true ] && return 0
+    for i in $(seq 1 30); do "$(db_tool admin)" ping >/dev/null 2>&1 && return 0; sleep 2; done
+    echo "The database did not answer within 60 seconds"
+    return 1
 }
 
-# Helper function for manual Node.js installation
-install_nodejs_manual() {
-    local version=$1
+# ----- Node.js --------------------------------------------------------------
+install_node() {
+    local v=$1 tmp
+    tmp=$(mktemp -d) || return 1
+    if run curl -fsSL -m 60 -o "$tmp/setup.sh" "https://deb.nodesource.com/setup_$v.x" &&
+        run bash "$tmp/setup.sh" && apt_install nodejs && { [ "$DRY" = true ] || have npm; }; then
+        rm -rf "$tmp"; return 0
+    fi
+    echo "NodeSource did not work; using the official nodejs.org build"
+    install_node_binary "$v" "$tmp"
+    local rc=$?
+    rm -rf "$tmp"
+    return "$rc"
+}
 
-    # Determine download URL based on version
-    local download_url
-    local node_dir_name
-
-    case $version in
-        "20")
-            download_url="https://nodejs.org/dist/latest-v20.x/node-v20.17.0-linux-x64.tar.xz"
-            node_dir_name="node-v20.17.0-linux-x64"
-            ;;
-        "22")
-            download_url="https://nodejs.org/dist/latest-v22.x/node-v22.8.0-linux-x64.tar.xz"
-            node_dir_name="node-v22.8.0-linux-x64"
-            ;;
-        "18")
-            download_url="https://nodejs.org/dist/latest-v18.x/node-v18.20.4-linux-x64.tar.xz"
-            node_dir_name="node-v18.20.4-linux-x64"
-            ;;
-        *)
-            # Default to Node.js 20 LTS
-            download_url="https://nodejs.org/dist/latest-v20.x/node-v20.17.0-linux-x64.tar.xz"
-            node_dir_name="node-v20.17.0-linux-x64"
-            ;;
+install_node_binary() {
+    local v=$1 tmp=$2 arch base="https://nodejs.org/dist/latest-v$1.x" file dir tool
+    case "$(uname -m)" in
+        x86_64) arch=x64 ;; aarch64 | arm64) arch=arm64 ;;
+        *) echo "No Node.js build for $(uname -m)"; return 1 ;;
     esac
-
-    local install_dir="/opt/nodejs"
-
-    echo "Downloading Node.js binary from: $download_url"
-
-    if timeout 120 curl -fsSL "$download_url" -o /tmp/nodejs.tar.xz 2>/dev/null; then
-        echo "Extracting Node.js..."
-        sudo mkdir -p "$install_dir"
-
-        if sudo tar -xf /tmp/nodejs.tar.xz -C /tmp/ 2>/dev/null; then
-            # Move extracted files to install directory
-            sudo cp -r "/tmp/$node_dir_name/"* "$install_dir/" 2>/dev/null
-
-            # Create symlinks
-            sudo ln -sf "$install_dir/bin/node" /usr/local/bin/node 2>/dev/null
-            sudo ln -sf "$install_dir/bin/npm" /usr/local/bin/npm 2>/dev/null
-            sudo ln -sf "$install_dir/bin/npx" /usr/local/bin/npx 2>/dev/null
-
-            # Add to PATH for current session
-            export PATH="$install_dir/bin:$PATH"
-
-            # Create profile script for system-wide PATH
-            echo "export PATH=\"$install_dir/bin:\$PATH\"" | sudo tee /etc/profile.d/nodejs.sh > /dev/null
-            sudo chmod +x /etc/profile.d/nodejs.sh
-
-            # Cleanup
-            rm -f /tmp/nodejs.tar.xz
-            sudo rm -rf "/tmp/$node_dir_name"
-
-            echo -e "${GREEN}✅ Node.js installed manually to $install_dir${NC}"
-            return 0
-        else
-            echo -e "${RED}❌ Failed to extract Node.js archive${NC}"
-            rm -f /tmp/nodejs.tar.xz
-            return 1
-        fi
-    else
-        echo -e "${RED}❌ Failed to download Node.js${NC}"
-        return 1
-    fi
+    curl -fsSL -m 60 -o "$tmp/SHASUMS256.txt" "$base/SHASUMS256.txt" || return 1
+    file=$(awk -v s="linux-$arch.tar.xz" 'substr($2, length($2) - length(s) + 1) == s {print $2}' "$tmp/SHASUMS256.txt")
+    [ -n "$file" ] || return 1
+    curl -fsSL -m 600 -o "$tmp/$file" "$base/$file" || return 1
+    ( cd "$tmp" && grep " $file\$" SHASUMS256.txt | sha256sum -c - ) || return 1
+    dir="/usr/local/lib/nodejs"
+    run mkdir -p "$dir" && run tar -xJf "$tmp/$file" -C "$dir" --no-same-owner || return 1
+    for tool in node npm npx; do run ln -sfn "$dir/${file%.tar.xz}/bin/$tool" "/usr/local/bin/$tool" || return 1; done
 }
 
-check_tool() {
-    local tool=$1
+# ----- Composer -------------------------------------------------------------
+install_composer() {
+    [ "$DRY" = true ] && { run composer-installer --install-dir=/usr/local/bin; return; }
+    have php || { echo "Composer needs PHP, which is not installed"; return 1; }
+    local tmp want got rc
+    tmp=$(mktemp -d) || return 1
+    want=$(curl -fsSL -m 30 https://composer.github.io/installer.sig)
+    curl -fsSL -m 60 -o "$tmp/installer.php" https://getcomposer.org/installer
+    got=$(sha384sum "$tmp/installer.php" 2>/dev/null | cut -d' ' -f1)
+    if [ -z "$want" ] || [ "$want" != "$got" ]; then
+        echo "Composer installer checksum mismatch or download failure"; rm -rf "$tmp"; return 1
+    fi
+    COMPOSER_ALLOW_SUPERUSER=1 php "$tmp/installer.php" --install-dir=/usr/local/bin --filename=composer
+    rc=$?
+    rm -rf "$tmp"
+    return "$rc"
+}
+
+# ----- setup ----------------------------------------------------------------
+FAILED=()
+step() { local name=$1; shift; task "$name" "$@" || FAILED+=("$name"); }
+
+base_packages() {
+    apt_install ca-certificates curl git rsync unzip xz-utils tar openssl acl cron iproute2
+}
+
+prepare_web_root() {
     local user
-    user=$(get_current_user)
+    user=$(owner_user)
+    # Only the top folder: existing sites keep their own permissions.
+    run mkdir -p "$WEB_ROOT" "$SITES_DIR" "$STATE_DIR" "$BACKUP_DIR" &&
+        run chown "$user:www-data" "$WEB_ROOT" && run chmod 2775 "$WEB_ROOT" &&
+        run chmod 700 "$BACKUP_DIR" || return 1
+    [ "$user" = root ] || run usermod -aG www-data "$user"
+}
 
-    if command -v "$tool" &>/dev/null; then
-        local version=""
-        case $tool in
-            nginx)
-                version=$(nginx -v 2>&1 | awk -F/ '{print $2}' | cut -d' ' -f1)
-                ;;
-            php)
-                version=$(php -r 'echo PHP_VERSION;' 2>/dev/null)
-                ;;
-            mysqld)
-                version=$(mysqld --version 2>/dev/null | awk '{print $3}' || echo "installed")
-                ;;
-            node)
-                version=$(node -v 2>/dev/null)
-                ;;
-            npm)
-                version=$(npm -v 2>/dev/null)
-                ;;
-            composer)
-                version=$(sudo -u "$user" -i composer --version 2>/dev/null | awk '{print $3}' || echo "installed")
-                ;;
+cmd_setup() {
+    local env="" php="" db="" node="" firewall="" user="" swap=false apache=false v options=() free
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --env) env=${2:-}; shift ;;
+            --php) php=${2:-}; shift ;;
+            --db) db=${2:-}; shift ;;
+            --node) node=${2:-}; shift ;;
+            --user) user=${2:-}; shift ;;
+            --firewall) firewall=yes ;;
+            --no-firewall) firewall=no ;;
+            *) die "Unknown option for setup: $1" ;;
         esac
-
-        if [ -n "$version" ]; then
-            echo -e "${GREEN}✅ $tool $version${NC}"
-        else
-            echo -e "${GREEN}✅ $tool (version unknown)${NC}"
-        fi
-        return 0
-    else
-        echo -e "${RED}❌ $tool${NC}"
-        return 1
-    fi
-}
-
-check_dependencies() {
-    echo -e "\n${YELLOW}Checking System Dependencies:${NC}"
-    check_tool "nginx"
-    check_tool "php"
-    check_tool "mysqld"
-    check_tool "node"
-    check_tool "npm"
-    check_tool "composer"
-}
-
-setup_server() {
-    show_header
-    echo -e "${YELLOW}This Is The Initial Server Setup${NC}"
-
-    local CURRENT_USER
-    CURRENT_USER=$(get_current_user)
-
-    # Check system resources and create swap if needed
-    ensure_swap
-
-    # Check if system has enough free space
-    local free_space_gb=$(df / | awk 'NR==2 {printf "%.1f", $4/1024/1024}')
-    echo -e "${BLUE}Available disk space: ${free_space_gb}GB${NC}"
-
-    if (( $(echo "$free_space_gb < 2.0" | bc -l) )); then
-        echo -e "${YELLOW}⚠️  Warning: Low disk space detected. Some installations may fail.${NC}"
-        read -p "Continue anyway? [y/N] " continue_setup
-        if [[ ! "$continue_setup" =~ ^[Yy]$ ]]; then
-            return 1
-        fi
-    fi
-
-    # PHP Version Selection using select (enter the option number)
-    echo -e "\n${YELLOW}Please select PHP version to install:${NC}"
-    PS3="Select PHP version (enter the option number): "
-    select chosen in 8.4 8.3 8.2 8.1; do
-        if [ -n "$chosen" ]; then
-            # Make php_version global so it's available to other functions
-            export php_version="$chosen"
-            break
-        else
-            echo "Invalid selection! Please enter the number corresponding to the PHP version."
-        fi
+        shift
     done
+    case "$env" in "" | server | local) ;; *) die "--env must be server or local" ;; esac
+    case "$db" in "" | mariadb | mysql | none) ;; *) die "--db must be mariadb, mysql or none" ;; esac
+    [[ "$php" =~ ^([0-9]+\.[0-9]+)?$ ]] || die "--php must look like 8.4"
+    [[ "$node" =~ ^([0-9]+|none)?$ ]] || die "--node must be a major version such as 24, or none"
+    [[ "$user" =~ ^([a-z_][a-z0-9_-]*)?$ ]] || die "Invalid user name: $user"
+    if ! have apt-get && [ "$DRY" = false ]; then die "site-manager needs Debian, Ubuntu or a derivative (apt)"; fi
 
-    echo -e "\n${BLUE}Selected PHP version: $php_version${NC}"
-
-    # Update package list with retry mechanism
-    echo -e "\n${YELLOW}Updating package list...${NC}"
-    local update_attempts=0
-    local max_update_attempts=3
-    local update_success=false
-
-    while [ $update_attempts -lt $max_update_attempts ] && [ "$update_success" = false ]; do
-        update_attempts=$((update_attempts + 1))
-        echo "Package update attempt $update_attempts/$max_update_attempts..."
-
-        if sudo apt-get update; then
-            update_success=true
-            echo -e "${GREEN}✅ Package list updated successfully${NC}"
-        else
-            echo -e "${RED}❌ Package update attempt $update_attempts failed${NC}"
-            if [ $update_attempts -lt $max_update_attempts ]; then
-                echo "Waiting 10 seconds before retry..."
-                sleep 10
-            fi
-        fi
-    done
-
-    if [ "$update_success" = false ]; then
-        echo -e "${RED}❌ Failed to update package list after $max_update_attempts attempts${NC}"
-        read -p "Continue with potentially outdated package list? [y/N] " continue_outdated
-        if [[ ! "$continue_outdated" =~ ^[Yy]$ ]]; then
-            return 1
-        fi
+    title "Server setup"
+    say "System: $(os_release PRETTY_NAME), $(mem_mb) MB memory"
+    free=$(df -Pk / | awk 'NR == 2 {print int($4 / 1024)}')
+    if [ "${free:-9999}" -lt 2500 ]; then
+        warn "Only $free MB of disk space is free; about 2500 MB is recommended"
+        confirm "Continue?" y || return 1
     fi
 
-    # Install essential packages first
-    echo -e "\n${YELLOW}Installing essential packages...${NC}"
-    if sudo apt-get install -y curl wget gnupg2 software-properties-common apt-transport-https ca-certificates lsb-release; then
-        echo -e "${GREEN}✅ Essential packages installed${NC}"
-    else
-        echo -e "${YELLOW}⚠️  Some essential packages failed to install, continuing...${NC}"
+    # --- preparation needed before the questions ---
+    if have cloud-init && [ "$DRY" = false ]; then
+        task "Wait for the cloud provider's first-boot setup" timeout 600 cloud-init status --wait ||
+            warn "First-boot setup reported a problem; continuing"
     fi
-
-    # Add PHP repository for better version availability
-    echo -e "\n${YELLOW}Adding PHP repository...${NC}"
-    if ! grep -q "ondrej/php" /etc/apt/sources.list.d/* 2>/dev/null; then
-        if curl -fsSL https://packages.sury.org/php/apt.gpg 2>/dev/null | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/php.gpg && \
-           echo "deb https://packages.sury.org/php/ $(lsb_release -sc) main" | sudo tee /etc/apt/sources.list.d/php.list > /dev/null && \
-           sudo apt-get update; then
-            echo -e "${GREEN}✅ PHP repository added successfully${NC}"
-        else
-            echo -e "${YELLOW}⚠️  Failed to add PHP repository, using system packages${NC}"
-        fi
-    else
-        echo -e "${GREEN}✅ PHP repository already configured${NC}"
+    # A database that failed under version 3 is left half-installed by this file.
+    run rm -f /etc/mysql/conf.d/low-memory.cnf
+    task "Finish any interrupted package installs" finish_interrupted_installs || warn "Continuing anyway"
+    task "Refresh package lists" apt_update || warn "Some package sources failed; continuing with the rest"
+    if ! task "Install base tools" base_packages && ! { have curl && have openssl; }; then
+        die "Nothing else can be installed without these. This is often temporary: run setup again in a few minutes"
     fi
+    task "Add PHP repository" add_php_repo || warn "Using the distribution's own PHP version"
 
-    # Nginx installation with fallback
-    echo -e "\n${YELLOW}Installing Nginx...${NC}"
-    if ! command -v nginx &>/dev/null; then
-        local nginx_installed=false
-        local nginx_attempts=0
-        local max_nginx_attempts=2
-
-        while [ $nginx_attempts -lt $max_nginx_attempts ] && [ "$nginx_installed" = false ]; do
-            nginx_attempts=$((nginx_attempts + 1))
-            echo "Nginx installation attempt $nginx_attempts/$max_nginx_attempts..."
-
-            if sudo apt-get install -y nginx; then
-                nginx_installed=true
-                sudo systemctl enable nginx
-                sudo systemctl start nginx
-                echo -e "${GREEN}✅ Nginx installed and started successfully${NC}"
-            else
-                echo -e "${RED}❌ Nginx installation attempt $nginx_attempts failed${NC}"
-                if [ $nginx_attempts -lt $max_nginx_attempts ]; then
-                    echo "Cleaning package cache and retrying..."
-                    sudo apt-get clean
-                    sudo apt-get update
-                    sleep 5
-                fi
-            fi
-        done
-
-        if [ "$nginx_installed" = false ]; then
-            echo -e "${RED}❌ Failed to install Nginx after $max_nginx_attempts attempts${NC}"
-            read -p "Continue without Nginx? [y/N] " skip_nginx
-            if [[ ! "$skip_nginx" =~ ^[Yy]$ ]]; then
-                return 1
-            fi
-        fi
-    else
-        echo -e "${GREEN}✅ Nginx is already installed${NC}"
+    # --- every question, up front ---
+    if [ -z "$env" ]; then
+        local n=1
+        [ "$(env_mode)" = local ] && n=2
+        choose "Where is this running?" "$n" "server|VPS or cloud server (public sites)" "local|My own computer (development)"
+        env=$REPLY
     fi
-
-    # Configure UFW Firewall for web server
-    echo -e "\n${YELLOW}Configuring UFW Firewall...${NC}"
-
-    # Check if UFW is installed
-    if ! command -v ufw &>/dev/null; then
-        echo -e "${YELLOW}Installing UFW firewall...${NC}"
-        if sudo apt-get install -y ufw; then
-            echo -e "${GREEN}✅ UFW installed successfully${NC}"
-        else
-            echo -e "${RED}❌ Failed to install UFW${NC}"
-            echo -e "${YELLOW}⚠️  Continuing without firewall configuration${NC}"
-        fi
-    else
-        echo -e "${GREEN}✅ UFW is already installed${NC}"
-    fi
-
-    # Configure firewall rules if UFW is available
-    if command -v ufw &>/dev/null; then
-        echo -e "${BLUE}Setting up firewall rules for web server...${NC}"
-
-        # Allow SSH (port 22) - important to not lock yourself out
-        sudo ufw allow ssh
-        echo -e "${GREEN}✅ Allowed SSH (port 22)${NC}"
-
-        # Allow HTTP (port 80) for web traffic
-        sudo ufw allow http
-        echo -e "${GREEN}✅ Allowed HTTP (port 80)${NC}"
-
-        # Allow HTTPS (port 443) for SSL/TLS traffic
-        sudo ufw allow https
-        echo -e "${GREEN}✅ Allowed HTTPS (port 443)${NC}"
-
-        # Check current UFW status
-        echo -e "\n${YELLOW}Current UFW status:${NC}"
-        sudo ufw status
-
-        # Enable UFW if it's not already active
-        if sudo ufw status | grep -q "Status: inactive"; then
-            echo -e "\n${YELLOW}Enabling UFW firewall...${NC}"
-            read -p "Enable UFW firewall now? [Y/n] " enable_ufw
-            if [[ ! "$enable_ufw" =~ ^[Nn]$ ]]; then
-                sudo ufw --force enable
-                echo -e "${GREEN}✅ UFW firewall is now active${NC}"
-            else
-                echo -e "${YELLOW}⚠️  UFW rules configured but firewall remains inactive${NC}"
-            fi
-        else
-            echo -e "${GREEN}✅ UFW firewall is already active${NC}"
-        fi
-    fi
-
-    # Enhanced PHP installation with multiple retry strategies
-    echo -e "\n${YELLOW}Installing PHP $php_version and extensions...${NC}"
-    local php_packages=(
-        "php$php_version-fpm"
-        "php$php_version-common"
-        "php$php_version-mysql"
-        "php$php_version-xml"
-        "php$php_version-curl"
-        "php$php_version-gd"
-        "php$php_version-cli"
-        "php$php_version-dev"
-        "php$php_version-imap"
-        "php$php_version-mbstring"
-        "php$php_version-opcache"
-        "php$php_version-soap"
-        "php$php_version-zip"
-        "php$php_version-sqlite3"
-        "php$php_version-bcmath"
-        "php$php_version-intl"
-    )
-
-    # Try to install PHP packages with multiple strategies
-    local php_install_success=false
-    local php_attempts=0
-    local max_php_attempts=3
-
-    while [ $php_attempts -lt $max_php_attempts ] && [ "$php_install_success" = false ]; do
-        php_attempts=$((php_attempts + 1))
-        echo -e "${YELLOW}PHP installation attempt $php_attempts/$max_php_attempts...${NC}"
-
-        # Strategy 1: Install all packages at once
-        if [ $php_attempts -eq 1 ]; then
-            echo "Installing all PHP packages together..."
-            if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${php_packages[@]}" 2>/dev/null; then
-                php_install_success=true
-            fi
-        fi
-
-        # Strategy 2: Install core packages first, then extensions
-        if [ $php_attempts -eq 2 ] && [ "$php_install_success" = false ]; then
-            echo "Installing PHP core packages first..."
-            local core_packages=("php$php_version-fpm" "php$php_version-common" "php$php_version-cli")
-            if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${core_packages[@]}" 2>/dev/null; then
-                echo "Installing PHP extensions..."
-                local extension_packages=("php$php_version-mysql" "php$php_version-xml" "php$php_version-curl" "php$php_version-gd" "php$php_version-mbstring" "php$php_version-opcache" "php$php_version-zip" "php$php_version-sqlite3" "php$php_version-bcmath" "php$php_version-intl")
-                if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${extension_packages[@]}" 2>/dev/null; then
-                    php_install_success=true
-                else
-                    echo -e "${YELLOW}⚠️  Core PHP installed but some extensions failed${NC}"
-                    php_install_success=true  # Accept partial success
-                fi
-            fi
-        fi
-
-        # Strategy 3: Install minimal PHP setup
-        if [ $php_attempts -eq 3 ] && [ "$php_install_success" = false ]; then
-            echo "Installing minimal PHP setup..."
-            local minimal_packages=("php$php_version-fpm" "php$php_version-cli" "php$php_version-mysql" "php$php_version-curl" "php$php_version-mbstring")
-            if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${minimal_packages[@]}" 2>/dev/null; then
-                php_install_success=true
-                echo -e "${YELLOW}⚠️  Minimal PHP installation completed${NC}"
-            fi
-        fi
-
-        if [ "$php_install_success" = false ] && [ $php_attempts -lt $max_php_attempts ]; then
-            echo "Cleaning package cache and waiting before retry..."
-            sudo apt-get clean
-            sudo apt-get autoclean
-            sleep 10
-        fi
-    done
-
-    if [ "$php_install_success" = true ]; then
-        # Start and enable PHP-FPM
-        if sudo systemctl enable php$php_version-fpm && sudo systemctl start php$php_version-fpm; then
-            echo -e "${GREEN}✅ PHP $php_version installed and started successfully${NC}"
-        else
-            echo -e "${YELLOW}⚠️  PHP installed but service failed to start${NC}"
-            echo "Attempting to fix PHP-FPM configuration..."
-
-            # Check for common PHP-FPM issues
-            local php_fpm_config="/etc/php/$php_version/fpm/pool.d/www.conf"
-            if [ -f "$php_fpm_config" ]; then
-                # Ensure proper user/group settings
-                sudo sed -i 's/^user = .*/user = www-data/' "$php_fpm_config"
-                sudo sed -i 's/^group = .*/group = www-data/' "$php_fpm_config"
-
-                # Retry starting the service
-                if sudo systemctl start php$php_version-fpm; then
-                    echo -e "${GREEN}✅ PHP-FPM service started after configuration fix${NC}"
-                else
-                    echo -e "${YELLOW}⚠️  PHP-FPM service still not starting, continuing anyway${NC}"
-                fi
-            fi
-        fi
-    else
-        echo -e "${RED}❌ Failed to install PHP $php_version after $max_php_attempts attempts${NC}"
-        echo -e "\n${YELLOW}💡 Alternative options:${NC}"
-        echo "   • Try a different PHP version (8.1, 8.2, 8.3)"
-        echo "   • Install PHP manually later: sudo apt install php-fpm php-mysql"
-        echo "   • Skip PHP for now (sites won't work without PHP)"
-
-        read -p "Continue without PHP? [y/N] " skip_php
-        if [[ ! "$skip_php" =~ ^[Yy]$ ]]; then
-            return 1
-        fi
-    fi
-
-    # Enhanced database installation with selection
-    install_database
-
-    # Enhanced Node.js installation
-    install_nodejs
-
-    # Enhanced Composer installation with multiple methods
-    echo -e "\n${YELLOW}Installing Composer...${NC}"
-    if ! command -v composer &>/dev/null; then
-        local composer_installed=false
-        local composer_attempts=0
-        local max_composer_attempts=4
-
-        while [ $composer_attempts -lt $max_composer_attempts ] && [ "$composer_installed" = false ]; do
-            composer_attempts=$((composer_attempts + 1))
-            echo -e "${YELLOW}Composer installation attempt $composer_attempts/$max_composer_attempts...${NC}"
-
-            case $composer_attempts in
-                1)
-                    # Method 1: Official installer via curl
-                    echo "Trying official Composer installer..."
-                    if timeout 60 curl -sS https://getcomposer.org/installer 2>/dev/null | php -- --install-dir=/tmp --filename=composer 2>/dev/null; then
-                        if sudo mv /tmp/composer /usr/local/bin/composer && sudo chmod +x /usr/local/bin/composer; then
-                            composer_installed=true
-                            echo -e "${GREEN}✅ Composer installed via official installer${NC}"
-                        fi
-                    fi
-                    ;;
-                2)
-                    # Method 2: Download specific version directly
-                    echo "Trying direct download method..."
-                    if timeout 60 wget -q -O /tmp/composer.phar https://github.com/composer/composer/releases/latest/download/composer.phar 2>/dev/null; then
-                        if sudo mv /tmp/composer.phar /usr/local/bin/composer && sudo chmod +x /usr/local/bin/composer; then
-                            composer_installed=true
-                            echo -e "${GREEN}✅ Composer installed via direct download${NC}"
-                        fi
-                    fi
-                    ;;
-                3)
-                    # Method 3: Package manager
-                    echo "Trying package manager installation..."
-                    if sudo apt-get install -y composer 2>/dev/null; then
-                        composer_installed=true
-                        echo -e "${GREEN}✅ Composer installed via package manager${NC}"
-                    fi
-                    ;;
-                4)
-                    # Method 4: Snap package
-                    if command -v snap &>/dev/null; then
-                        echo "Trying Snap package..."
-                        if sudo snap install composer --classic 2>/dev/null; then
-                            composer_installed=true
-                            echo -e "${GREEN}✅ Composer installed via Snap${NC}"
-                        fi
-                    fi
-                    ;;
-            esac
-
-            if [ "$composer_installed" = false ] && [ $composer_attempts -lt $max_composer_attempts ]; then
-                echo "Waiting 10 seconds before next attempt..."
-                sleep 10
-            fi
-        done
-
-        if [ "$composer_installed" = false ]; then
-            echo -e "${RED}❌ Failed to install Composer after $max_composer_attempts${NC}"
-            echo -e "\n${YELLOW}💡 Manual installation options:${NC}"
-            echo "   • Visit: https://getcomposer.org/download/"
-            echo "   • Run: php -r \"copy('https://getcomposer.org/installer', 'composer-setup.php');\""
-            echo "   • Then: php composer-setup.php --install-dir=/usr/local/bin --filename=composer"
-
-            read -p "Continue without Composer? [y/N] " skip_composer
-            if [[ ! "$skip_composer" =~ ^[Yy]$ ]]; then
-                return 1
-            fi
-        else
-            # Verify Composer installation
-            if command -v composer &>/dev/null; then
-                local composer_version=$(composer --version 2>/dev/null | head -1)
-                echo -e "${GREEN}✅ Composer verification: $composer_version${NC}"
-            fi
-
-            # Check if /usr/local/bin is in PATH
-            if ! echo "$PATH" | grep -q "/usr/local/bin"; then
-                echo -e "\n${YELLOW}⚠️  /usr/local/bin is not in your PATH${NC}"
-
-                # Detect shell configuration file
-                detect_shell_config() {
-                    local user_home
-                    if [ -n "$SUDO_USER" ]; then
-                        user_home=$(eval echo "~$SUDO_USER")
-                    else
-                        user_home="$HOME"
-                    fi
-
-                    case $(basename "$SHELL") in
-                        bash*)  echo "$user_home/.bashrc" ;;
-                        zsh*)   echo "$user_home/.zshrc" ;;
-                        fish*)  echo "$user_home/.config/fish/config.fish" ;;
-                        *)      echo "$user_home/.profile" ;;
-                    esac
-                }
-
-                config_file=$(detect_shell_config)
-                echo "Detected shell configuration file: $config_file"
-
-                read -p "Add /usr/local/bin to PATH in $config_file? [Y/n] " response
-                if [[ ! "$response" =~ ^[Nn] ]]; then
-                    # Create backup
-                    if [ -f "$config_file" ]; then
-                        cp "$config_file" "$config_file.backup.$(date +%Y%m%d_%H%M%S)"
-                    fi
-
-                    # Add PATH export
-                    echo -e "\n# Added by Site Manager" >> "$config_file"
-                    echo 'export PATH="$PATH:/usr/local/bin"' >> "$config_file"
-
-                    if [ -n "$SUDO_USER" ]; then
-                        sudo chown "$SUDO_USER:$SUDO_USER" "$config_file"
-                    fi
-
-                    echo -e "${GREEN}✅ Added /usr/local/bin to PATH in $config_file${NC}"
-                    echo -e "${YELLOW}💡 Please run: source $config_file (or restart your terminal)${NC}"
-                else
-                    echo -e "${YELLOW}⚠️  You may need to add /usr/local/bin to your PATH manually${NC}"
-                fi
-            else
-                echo -e "${GREEN}✅ /usr/local/bin is already in PATH${NC}"
-            fi
-        fi
-    else
-        echo -e "${GREEN}✅ Composer is already installed${NC}"
-    fi
-
-    # Configure permissions
-    echo -e "\n${YELLOW}Configuring web directory permissions...${NC}"
-    sudo mkdir -p "$WEB_ROOT"
-    sudo chown -R "$CURRENT_USER":www-data "$WEB_ROOT"
-    sudo chmod -R 775 "$WEB_ROOT"
-
-    # Add user to www-data group
-    if ! groups "$CURRENT_USER" | grep -q www-data; then
-        sudo usermod -aG www-data "$CURRENT_USER"
-        echo -e "${GREEN}✅ Added $CURRENT_USER to www-data group${NC}"
-        echo -e "${YELLOW}💡 Please log out and back in for group changes to take effect${NC}"
-    else
-        echo -e "${GREEN}✅ $CURRENT_USER is already in www-data group${NC}"
-    fi
-
-    # Create site-manager config directory
-    sudo mkdir -p "$CONFIG_DIR"
-    echo "php_version=$php_version" | sudo tee "$CONFIG_DIR/config" > /dev/null
-    sudo chmod 644 "$CONFIG_DIR/config"
-
-    # Clean up temporary swap if created
-    cleanup_temp_swap
-
-    echo -e "\n${GREEN}🎉 Server setup completed!${NC}"
-    echo -e "\n${BLUE}📋 Installation Summary:${NC}"
-
-    # Show what was actually installed
-    if command -v nginx &>/dev/null; then
-        echo -e "  • Nginx: $(nginx -v 2>&1 | awk -F/ '{print $2}' | cut -d' ' -f1)"
-    else
-        echo -e "  • Nginx: ${RED}Not installed${NC}"
-    fi
-
-    if command -v php &>/dev/null; then
-        echo -e "  • PHP: $php_version"
-    else
-        echo -e "  • PHP: ${RED}Not installed${NC}"
-    fi
-
-    if command -v mysqld &>/dev/null; then
-        echo -e "  • MySQL: $(mysqld --version 2>/dev/null | awk '{print $3}' || echo 'installed')"
-    else
-        echo -e "  • MySQL: ${RED}Not installed${NC}"
-    fi
-
-    if command -v node &>/dev/null; then
-        echo -e "  • Node.js: $(node -v 2>/dev/null)"
-    else
-        echo -e "  • Node.js: ${RED}Not installed${NC}"
-    fi
-
-    if command -v npm &>/dev/null; then
-        echo -e "  • npm: $(npm -v 2>/dev/null)"
-    else
-        echo -e "  • npm: ${RED}Not installed${NC}"
-    fi
-
-    if command -v composer &>/dev/null; then
-        echo -e "  • Composer: $(composer --version 2>/dev/null | awk '{print $3}' || echo 'installed')"
-    else
-        echo -e "  • Composer: ${RED}Not installed${NC}"
-    fi
-
-    echo -e "\n${YELLOW}💡 Next Steps:${NC}"
-    echo -e "  1. Run: source ~/.bashrc (or restart your terminal)"
-    echo -e "  2. Check installation: sudo site-manager check"
-    echo -e "  3. Create your first site: sudo site-manager"
-    echo -e "  4. Select option 1 (Create New Project)"
-
-    echo -e "\n${BLUE}💡 If any service failed to install:${NC}"
-    echo -e "  • You can retry: sudo site-manager setup"
-    echo -e "  • Or install manually later"
-    echo -e "  • Check system resources and add more memory if needed"
-    echo -e "  • For Laravel projects, SQLite can be used instead of MySQL"
-}
-
-configure_existing_project() {
-    local CURRENT_USER
-    CURRENT_USER=$(get_current_user)
-
-    echo -e "${YELLOW}Configure Existing Project in /var/www${NC}"
-
-    # List existing projects in /var/www
-    echo -e "\n${BLUE}Available projects in $WEB_ROOT:${NC}"
-    if [ -d "$WEB_ROOT" ] && [ "$(ls -A "$WEB_ROOT" 2>/dev/null)" ]; then
-        local count=1
-        local projects=()
-
-        # Store projects in array and display them
-        for dir in "$WEB_ROOT"/*; do
-            if [ -d "$dir" ]; then
-                local project_name=$(basename "$dir")
-                projects[count]="$project_name"
-                echo "  $count) $project_name"
-                ((count++))
-            fi
-        done
-
-        if [ ${#projects[@]} -eq 0 ]; then
-            echo -e "${RED}❌ No projects found in $WEB_ROOT${NC}"
-            return 1
-        fi
-
-        echo -e "\n${YELLOW}Select a project or enter a custom path:${NC}"
-        read -p "Enter project number (1-$((count-1))) or full path: " selection
-
-        local project_path=""
-        local project_name=""
-
-        # Check if selection is a number
-        if [[ "$selection" =~ ^[0-9]+$ ]] && [ "$selection" -ge 1 ] && [ "$selection" -lt "$count" ]; then
-            project_name="${projects[$selection]}"
-            project_path="$WEB_ROOT/$project_name"
-        else
-            # Treat as custom path
-            project_path=$(realpath "$selection" 2>/dev/null)
-            if [ -z "$project_path" ] || [ ! -d "$project_path" ]; then
-                echo -e "${RED}❌ Invalid selection or path does not exist: $selection${NC}"
-                return 1
-            fi
-            project_name=$(basename "$project_path")
-        fi
-
-        echo "Selected project: $project_name"
-        echo "Project path: $project_path"
-
-    else
-        echo -e "${RED}❌ $WEB_ROOT directory is empty or does not exist${NC}"
-        echo -e "${YELLOW}💡 Use 'Create New Project' or 'Move Project' first${NC}"
-        return 1
-    fi
-
-    # Get domain name with validation
-    while true; do
-        read -p "Enter domain name for this project: " domain
-        if [ -z "$domain" ] || [ "$domain" = "exit" ]; then
-            echo -e "${RED}Error: Please enter a valid domain name${NC}"
-            continue
-        fi
-
-        # Check if domain already has configuration
-        if [ -f "${NGINX_DIR}/sites-available/${domain}" ]; then
-            echo -e "${YELLOW}Warning: Nginx configuration already exists for domain: $domain${NC}"
-            read -p "Overwrite existing configuration? [y/N] " overwrite
-            if [[ "$overwrite" =~ ^[Yy]$ ]]; then
-                break
-            else
-                continue
-            fi
-        fi
-
-        # Basic domain validation
-        if [[ "$domain" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]] || [[ "$domain" =~ \.test$ ]] || [[ "$domain" =~ \.local$ ]]; then
-            break
-        else
-            echo -e "${YELLOW}Warning: '$domain' doesn't look like a valid domain. Continue anyway? [y/N]${NC}"
-            read -p "" confirm
-            if [[ "$confirm" =~ ^[Yy]$ ]]; then
-                break
-            fi
-        fi
-    done
-
-    # Detect project type and set document root
-    local is_laravel=false
-    local document_root="$project_path"
-
-    if [ -f "$project_path/artisan" ] && [ -d "$project_path/app" ] && [ -f "$project_path/composer.json" ]; then
-        is_laravel=true
-        document_root="$project_path/public"
-        echo -e "${GREEN}Laravel project detected!${NC}"
-        echo "Document root will be set to: $document_root"
-
-        # Offer to fix Laravel permissions
-        read -p "Fix Laravel permissions? [Y/n] " fix_perms
-        if [[ ! "$fix_perms" =~ ^[Nn]$ ]]; then
-            echo "Setting Laravel permissions..."
-            for dir in storage bootstrap/cache; do
-                if [ -d "$project_path/$dir" ]; then
-                    sudo chown -R "$CURRENT_USER":www-data "$project_path/$dir"
-                    sudo find "$project_path/$dir" -type d -exec chmod 775 {} \;
-                    sudo find "$project_path/$dir" -type f -exec chmod 664 {} \;
-                    sudo chmod -R g+s "$project_path/$dir"
-                fi
+    conf_set environment "$env" || die "Cannot write $CONFIG_FILE"
+
+    if [ "$(owner_user)" = root ] || [ -n "$user" ]; then
+        if [ -z "$user" ] && [ "$env" = server ]; then
+            say "You are logged in as root. Sites are safer owned by a separate user."
+            while true; do
+                ask "User to own the sites (created if missing)" deploy
+                [[ "$REPLY" =~ ^[a-z_][a-z0-9_-]*$ ]] && break
+                warn "Use lowercase letters, digits, - and _"
             done
-
-            # Handle database directory if exists
-            if [ -d "$project_path/database" ]; then
-                sudo chown -R "$CURRENT_USER":www-data "$project_path/database"
-                sudo find "$project_path/database" -type d -exec chmod 775 {} \;
-                sudo find "$project_path/database" -type f -exec chmod 664 {} \;
-                sudo chmod -R g+s "$project_path/database"
-            fi
-
-            # Set execute permissions for artisan
-            if [ -f "$project_path/artisan" ]; then
-                sudo chmod +x "$project_path/artisan"
-            fi
-
-            echo -e "${GREEN}✅ Laravel permissions set${NC}"
-        fi
-
-        # Check for missing files
-        if [ ! -f "$project_path/.env" ] && [ -f "$project_path/.env.example" ]; then
-            read -p "Create .env file from .env.example? [Y/n] " create_env
-            if [[ ! "$create_env" =~ ^[Nn]$ ]]; then
-                sudo -u "$CURRENT_USER" cp "$project_path/.env.example" "$project_path/.env"
-                echo -e "${GREEN}✅ .env file created${NC}"
-
-                # Generate app key if needed
-                if grep -q "APP_KEY=$" "$project_path/.env" 2>/dev/null; then
-                    read -p "Generate Laravel application key? [Y/n] " gen_key
-                    if [[ ! "$gen_key" =~ ^[Nn]$ ]]; then
-                        sudo -u "$CURRENT_USER" bash -c "cd '$project_path' && php artisan key:generate --ansi"
-                        echo -e "${GREEN}✅ Application key generated${NC}"
-                    fi
-                fi
-            fi
-        fi
-
-        # Check for vendor directory
-        if [ ! -d "$project_path/vendor" ] && [ -f "$project_path/composer.json" ]; then
-            read -p "Install Composer dependencies? [Y/n] " install_deps
-            if [[ ! "$install_deps" =~ ^[Nn]$ ]]; then
-                echo "Installing Composer dependencies..."
-                if sudo -u "$CURRENT_USER" bash -c "cd '$project_path' && composer install --no-dev --optimize-autoloader"; then
-                    echo -e "${GREEN}✅ Composer dependencies installed${NC}"
-                else
-                    echo -e "${YELLOW}⚠️  Failed to install Composer dependencies${NC}"
-                fi
-            fi
-        fi
-
-    else
-        echo "Standard PHP project detected."
-        echo "Document root will be set to: $document_root"
-
-        # Check for index file
-        if [ ! -f "$project_path/index.php" ] && [ ! -f "$project_path/index.html" ] && [ ! -f "$project_path/index.htm" ]; then
-            read -p "No index file found. Create index.php? [Y/n] " create_index
-            if [[ ! "$create_index" =~ ^[Nn]$ ]]; then
-                echo "Creating welcome index.php..."
-                sudo bash -c "cat > '$project_path/index.php'" <<EOL
-<?php
-echo "<html><head><title>Welcome to $domain</title><style>body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; background: #f5f5f5; }</style></head><body><h1>Project Configured Successfully!</h1><p>Your existing project is now accessible via <strong>http://$domain</strong></p><p>Project location: <code>$project_path</code></p><p>For more information, visit <a href=\"https://github.com/williamug/site-manager\">Site Manager</a>.</p></body></html>";
-?>
-EOL
-                sudo chown "$CURRENT_USER":www-data "$project_path/index.php"
-                sudo chmod 644 "$project_path/index.php"
-                echo -e "${GREEN}✅ Welcome index.php created${NC}"
-            fi
+            user=$REPLY
         fi
     fi
 
-    # Ensure proper basic permissions
-    sudo chown -R "$CURRENT_USER":www-data "$project_path"
-    sudo find "$project_path" -type d -exec chmod 755 {} \;
-    sudo find "$project_path" -type f -exec chmod 644 {} \;
-
-    # Setup Nginx configuration
-    echo -e "\n${YELLOW}Creating Nginx configuration...${NC}"
-    setup_nginx "$domain" "$document_root"
-
-    echo -e "${GREEN}✅ Project successfully configured!${NC}"
-    echo -e "${GREEN}📁 Project: ${project_name}${NC}"
-    echo -e "${GREEN}📂 Location: ${project_path}${NC}"
-    echo -e "${GREEN}🌐 URL: http://${domain}${NC}"
-
-    if [ "$is_laravel" = true ]; then
-        echo -e "${YELLOW}💡 Laravel Tips:${NC}"
-        echo "   • Configure your .env file: $project_path/.env"
-        echo "   • Run migrations: php artisan migrate"
-        echo "   • Install npm dependencies: npm install && npm run build"
-        echo "   • Check storage and cache permissions"
+    if [ -z "$php" ]; then
+        for v in $(php_available); do options+=("$v|PHP $v"); done
+        if [ ${#options[@]} -gt 0 ]; then choose "PHP version" 1 "${options[@]}"; php=$REPLY; else php=8.4; fi
     fi
-}
-
-create_site() {
-    local CURRENT_USER
-    CURRENT_USER=$(get_current_user)
-    read -p "Enter domain name (e.g., example.test): " domain
-    read -p "Project path relative to ${WEB_ROOT}: " path
-    read -p "Is this a Laravel project? [y/N]: " laravel
-
-    full_path="${WEB_ROOT}/${path}"
-
-    sudo mkdir -p "$full_path"
-    sudo chown -R "$CURRENT_USER":www-data "$full_path"
-    sudo chmod -R 775 "$full_path"
-
-    if [[ "$laravel" =~ ^[Yy]$ ]]; then
-        if [ -z "$(ls -A "$full_path")" ]; then
-            echo "Installing Laravel project..."
-            sudo -u "$CURRENT_USER" -i bash -c "cd '$full_path' && composer create-project --prefer-dist laravel/laravel ."
-            if [ $? -ne 0 ]; then
-                echo "Laravel installation failed!"
-                exit 1
-            fi
-            echo -e "\n${YELLOW}Setting Laravel directory permissions...${NC}"
-            sudo -u "$CURRENT_USER" mkdir -p "$full_path/database"
-            for dir in storage bootstrap/cache database; do
-                sudo chown -R "$CURRENT_USER":www-data "$full_path/$dir"
-                sudo find "$full_path/$dir" -type d -exec chmod 775 {} \;
-                sudo find "$full_path/$dir" -type f -exec chmod 664 {} \;
-                sudo chmod -R g+s "$full_path/$dir"
-            done
-            if [ -f "$full_path/.env" ] && grep -E "^[[:space:]]*#?[[:space:]]*DB_CONNECTION=sqlite" "$full_path/.env" > /dev/null; then
-                echo "Configuring SQLite database..."
-                sudo -u "$CURRENT_USER" touch "$full_path/database/database.sqlite"
-                sudo chown "$CURRENT_USER":www-data "$full_path/database/database.sqlite"
-                sudo chmod 664 "$full_path/database/database.sqlite"
-            fi
+    if [ -n "$(db_server)" ]; then
+        ok "Database server already installed; keeping it"; db=none
+    elif [ -z "$db" ]; then
+        options=("mariadb|MariaDB (recommended, light on memory)")
+        apt_has mysql-server && options+=("mysql|MySQL")
+        options+=("none|None (use SQLite or a remote database)")
+        choose "Database" 1 "${options[@]}"; db=$REPLY
+    fi
+    if [ -z "$node" ]; then
+        if have node && have npm; then ok "Node.js $(node -v) already installed; keeping it"; node=none
+        else
+            choose "Node.js" 1 "24|Node.js 24 LTS (recommended)" "26|Node.js 26 LTS" "22|Node.js 22 (until April 2027)" "none|None"
+            node=$REPLY
         fi
-        document_root="${full_path}/public"
-    else
-        index_file="${full_path}/index.php"
-        echo "Creating index.php with welcome message..."
-        sudo bash -c "cat > '$index_file'" <<EOL
-<?php
-    echo "<html><head><title>Welcome</title><style>body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; }</style></head><body><h1>Welcome to Site Manager</h1><p>If you see this page, Site Manager has successfully installed your project.</p><p>For more information, visit <a href="https://github.com/Williamug/site-manager">GitHub</a>.</p><p>Happy coding!</p></body></html>";
-?>
-EOL
-        sudo chown "$CURRENT_USER":www-data "$index_file"
-        sudo chmod 664 "$index_file"
-        document_root="$full_path"
     fi
-
-    # Debug: Print document_root to verify it's set correctly
-    echo -e "\n${YELLOW}Debug: document_root = ${document_root}${NC}"
-
-    if [ -z "$document_root" ]; then
-        echo -e "${RED}Error: document_root is empty!${NC}"
-        exit 1
+    if svc_active apache2 2>/dev/null; then
+        warn "Apache is running and uses port 80, which Nginx needs"
+        confirm "Stop and disable Apache? Sites it serves will go offline" n && apache=true
     fi
+    if [ -z "$firewall" ]; then
+        local d=n
+        [ "$env" = server ] && d=y
+        if confirm "Turn on the firewall (allows SSH, HTTP and HTTPS only)?" "$d"; then firewall=yes; else firewall=no; fi
+    fi
+    if needs_swap && confirm "Little memory here. Add a 1 GB swap file so installs do not run out?" y; then swap=true; fi
 
-    setup_nginx "$domain" "$document_root"
-    echo -e "${GREEN}Project created: http://${domain}${NC}"
-}
+    # --- unattended from here ---
+    title "Installing (no more questions)"
+    [ "$swap" = true ] && step "Create swap file" create_swap
+    if [ -n "$user" ]; then
+        id "$user" >/dev/null 2>&1 || step "Create user $user" run useradd -m -s /bin/bash "$user"
+        conf_set site_user "$user"
+    fi
+    [ "$apache" = true ] && step "Stop Apache" stop_apache
+    step "Nginx" install_nginx
+    if task "PHP $php" install_php "$php"; then conf_set php_version "$php"; else FAILED+=("PHP $php"); fi
+    [ "$db" = none ] || step "Database ($db)" install_database "$db"
+    [ "$node" = none ] || step "Node.js $node" install_node "$node"
+    have composer || step "Composer" install_composer
+    step "Web folder $WEB_ROOT" prepare_web_root
+    [ "$firewall" = yes ] && step "Firewall" setup_firewall
 
-delete_site() {
-    local domain delete_files project_root document_root
-    read -p "Enter domain to delete: " domain
-    local config_file="${NGINX_DIR}/sites-available/${domain}"
-    if [ ! -f "$config_file" ]; then
-        echo -e "${RED}Error: No configuration found for ${domain}${NC}"
+    title "Result"
+    if [ ${#FAILED[@]} -gt 0 ]; then
+        for v in "${FAILED[@]}"; do err "$v"; done
+        say "Everything else is in place. Run 'site-manager setup' again to retry; finished parts are skipped or kept."
+        hint "Log: $LOG_FILE"
         return 1
     fi
-    document_root=$(grep -m1 "root " "$config_file" | awk '{print $2}' | tr -d ';')
-    if [[ "$document_root" == *"/public" ]]; then
-        project_root=$(dirname "$document_root")
-    else
-        project_root="$document_root"
-    fi
-    echo -e "\n${RED}WARNING: This will permanently delete:${NC}"
-    echo "• Domain configuration: $config_file"
-    echo "• Hosts entry: $domain"
-    echo "• Project files: $project_root"
-    read -p "Are you sure you want to do this? [y/N] " confirm
-    if [[ ! "$confirm" =~ ^[Yy] ]]; then
-        echo "Deletion cancelled"
+    ok "Server is ready. Create a site with: sudo site-manager new"
+    [ "$firewall" = yes ] && hint "Your cloud provider may have its own firewall: open ports 80 and 443 there too."
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# sites: site records, nginx configuration, hosts file, databases, permissions
+#
+# $SITES_DIR/<domain> is the source of truth; nginx configuration is generated
+# from it. Custom nginx rules go in $NGINX_DIR/site-manager/<domain>/*.conf.
+# ---------------------------------------------------------------------------
+valid_domain() {
+    [ "${#1}" -le 253 ] && [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]]
+}
+need_domain() { valid_domain "${1:-}" || die "Not a valid domain name: '${1:-}'"; }
+
+# .dev is a real public ending, so it only counts as local on a local machine.
+is_local_domain() {
+    case "$1" in
+        localhost | *.localhost | *.test | *.local) return 0 ;;
+        *) ! is_server ;;
+    esac
+}
+
+site_exists() { [ -f "$SITES_DIR/$1" ] || [ -f "$NGINX_DIR/sites-available/$1" ]; }
+list_sites() {
+    local f name
+    for f in "$SITES_DIR"/* "$NGINX_DIR"/sites-available/*; do
+        [ -f "$f" ] || continue
+        name=$(basename "$f")
+        case "$name" in default | *.backup.* | *.dpkg-*) continue ;; esac
+        valid_domain "$name" && echo "$name"
+    done | sort -u
+}
+
+S_KEYS="path public type php ssl cert key aliases db db_user worker"
+reset_site() {
+    S_DOMAIN=$1 S_path='' S_public='' S_type=php S_php='' S_ssl=none S_cert='' S_key=''
+    S_aliases='' S_db='' S_db_user='' S_worker=off
+}
+load_site() {
+    local key value
+    need_domain "$1"
+    reset_site "$1"
+    if [ ! -f "$SITES_DIR/$1" ]; then
+        [ -f "$NGINX_DIR/sites-available/$1" ] || die "No site called $1 (see: site-manager list)"
+        read_vhost "$1"
         return
     fi
-    sudo rm -f "$config_file"
-    sudo rm -f "${NGINX_DIR}/sites-enabled/${domain}"
-    sudo sed -i "/${domain}/d" /etc/hosts
-    if [ -d "$project_root" ]; then
-        read -p "Delete project files? [y/N] " delete_files
-        if [[ "$delete_files" =~ ^[Yy] ]]; then
-            sudo rm -rfv "$project_root"
-        fi
-    fi
-    sudo systemctl reload nginx
-    echo -e "${GREEN}Project ${domain} removed!${NC}"
+    for key in $S_KEYS; do
+        value=$(kv_get "$SITES_DIR/$1" "$key")
+        [ -n "$value" ] && printf -v "S_$key" '%s' "$value"
+    done
+    return 0
+}
+save_site() {
+    local key var
+    for key in $S_KEYS; do var="S_$key"; printf '%s=%s\n' "$key" "${!var}"; done | write_file "$SITES_DIR/$S_DOMAIN" 644
+}
+site_root() { echo "$S_path${S_public:+/$S_public}"; }
+
+# Understand a site made by site-manager 3 or by hand.
+read_vhost() {
+    local file="$NGINX_DIR/sites-available/$1" root names
+    directive() { awk -v d="$1" '$1 == d {sub(/^[ \t]*[^ \t]+[ \t]+/, ""); sub(/;.*/, ""); print; exit}' "$file"; }
+    root=$(directive root)
+    [ -n "$root" ] || die "Cannot find the folder for $1 in $file"
+    S_path=${root%/}
+    case "$S_path" in */public) S_path=${S_path%/public}; S_public=public ;; esac
+    S_php=$(sed -nE 's/.*php([0-9]+\.[0-9]+)-fpm.*/\1/p' "$file" | head -n 1)
+    if [ -f "$S_path/artisan" ]; then S_type=laravel; elif [ -z "$S_php" ]; then S_type=static; fi
+    for names in $(directive server_name); do [ "$names" = "$1" ] || S_aliases="${S_aliases:+$S_aliases }$names"; done
+    S_cert=$(directive ssl_certificate); S_key=$(directive ssl_certificate_key)
+    case "$S_cert" in
+        "") S_ssl=none ;;
+        */letsencrypt/*) S_ssl=letsencrypt ;;
+        "$SSL_DIR"/*) S_ssl=self ;;
+        *) S_ssl=custom ;;
+    esac
 }
 
-move_project() {
-    local CURRENT_USER
-    CURRENT_USER=$(get_current_user)
-
-    echo -e "${YELLOW}Moving Project to /var/www/${NC}"
-
-    # Get source path
-    read -p "Enter full path to project: " source_path
-    source_path=$(realpath "$source_path" 2>/dev/null)
-
-    if [ -z "$source_path" ] || [ ! -d "$source_path" ]; then
-        echo -e "${RED}Error: Source directory '$source_path' does not exist.${NC}"
-        return 1
-    fi
-
-    echo "Source path resolved to '$source_path'"
-
-    # Get domain name with validation
-    while true; do
-        read -p "Enter domain name: " domain
-        if ( [ -z "$domain" ] || [ "$domain" = "exit" ] ); then
-            echo -e "${RED}Error: Please enter a valid domain name (not empty or 'exit')${NC}"
-            continue
-        fi
-        # Basic domain validation
-        if [[ "$domain" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]] || [[ "$domain" =~ \.test$ ]] || [[ "$domain" =~ \.local$ ]]; then
-            break
-        else
-            echo -e "${YELLOW}Warning: '$domain' doesn't look like a valid domain. Continue anyway? [y/N]${NC}"
-            read -p "" confirm
-            if [[ "$confirm" =~ ^[Yy]$ ]]; then
-                break
-            fi
-        fi
-    done
-
-    project_name=$(basename "$source_path")
-    target_path="${WEB_ROOT}/${project_name}"
-
-    echo "Target path will be '$target_path'"
-
-    # Check if target already exists
-    if [ -d "$target_path" ]; then
-        echo -e "${YELLOW}Warning: Target directory '$target_path' already exists.${NC}"
-        read -p "Overwrite? [y/N] " overwrite
-        if [[ ! "$overwrite" =~ ^[Yy]$ ]]; then
-            echo "Operation cancelled."
-            return 1
-        fi
-    fi
-
-    # Create target directory if it doesn't exist
-    if ! sudo mkdir -p "$target_path"; then
-        echo -e "${RED}Error: Failed to create target directory '$target_path'${NC}"
-        return 1
-    fi
-
-    # Copy files using rsync
-    echo "Copying files from '$source_path' to '$target_path'..."
-    if ! sudo rsync -av --exclude='.git' --exclude='node_modules' --exclude='vendor' "$source_path/" "$target_path/"; then
-        echo -e "${RED}Error: Failed to copy files to '$target_path'${NC}"
-        return 1
-    fi
-
-    # Set ownership and basic permissions
-    sudo chown -R "$CURRENT_USER":www-data "$target_path"
-    sudo find "$target_path" -type d -exec chmod 755 {} \;
-    sudo find "$target_path" -type f -exec chmod 644 {} \;
-
-    # Detect if it's a Laravel project
-    local is_laravel=false
-    local document_root="$target_path"
-
-    if [ -f "$target_path/artisan" ] && [ -d "$target_path/app" ] && [ -f "$target_path/composer.json" ]; then
-        is_laravel=true
-        document_root="$target_path/public"
-        echo -e "${GREEN}Laravel project detected!${NC}"
-
-        # Set Laravel-specific permissions
-        echo "Setting Laravel permissions..."
-        for dir in storage bootstrap/cache; do
-            if [ -d "$target_path/$dir" ]; then
-                sudo chown -R "$CURRENT_USER":www-data "$target_path/$dir"
-                sudo find "$target_path/$dir" -type d -exec chmod 775 {} \;
-                sudo find "$target_path/$dir" -type f -exec chmod 664 {} \;
-                sudo chmod -R g+s "$target_path/$dir"
-            fi
-        done
-
-        # Handle database directory if exists
-        if [ -d "$target_path/database" ]; then
-            sudo chown -R "$CURRENT_USER":www-data "$target_path/database"
-            sudo find "$target_path/database" -type d -exec chmod 775 {} \;
-            sudo find "$target_path/database" -type f -exec chmod 664 {} \;
-            sudo chmod -R g+s "$target_path/database"
-        fi
-
-        # Set execute permissions for artisan
-        if [ -f "$target_path/artisan" ]; then
-            sudo chmod +x "$target_path/artisan"
-        fi
-
-        # Install dependencies if composer.json exists but no vendor directory
-        if [ -f "$target_path/composer.json" ] && [ ! -d "$target_path/vendor" ]; then
-            echo "Installing Composer dependencies..."
-            sudo -u "$CURRENT_USER" bash -c "cd '$target_path' && composer install --no-dev --optimize-autoloader"
-        fi
-
-        # Create .env if .env.example exists but no .env
-        if [ -f "$target_path/.env.example" ] && [ ! -f "$target_path/.env" ]; then
-            echo "Creating .env file from .env.example..."
-            sudo -u "$CURRENT_USER" cp "$target_path/.env.example" "$target_path/.env"
-            sudo -u "$CURRENT_USER" bash -c "cd '$target_path' && php artisan key:generate --ansi"
-        fi
-    else
-        echo "Standard PHP project detected."
-        # Create index.php if no index file exists
-        if [ ! -f "$target_path/index.php" ] && [ ! -f "$target_path/index.html" ]; then
-            echo "Creating welcome index.php..."
-            sudo bash -c "cat > '$target_path/index.php'" <<EOL
-<?php
-echo "<html><head><title>Welcome to $domain</title><style>body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; background: #f5f5f5; }</style></head><body><h1>Project Moved Successfully!</h1><p>Your project has been moved to <code>/var/www/</code> and is accessible via <strong>http://$domain</strong></p><p>For more information, visit <a href=\"https://github.com/williamug/site-manager\">Site Manager</a>.</p></body></html>";
-?>
-EOL
-            sudo chown "$CURRENT_USER":www-data "$target_path/index.php"
-            sudo chmod 644 "$target_path/index.php"
-        fi
-    fi
-
-    # Setup Nginx configuration
-    setup_nginx "$domain" "$document_root"
-
-    echo -e "${GREEN}✅ Project successfully moved!${NC}"
-    echo -e "${GREEN}📁 Location: ${target_path}${NC}"
-    echo -e "${GREEN}🌐 URL: http://${domain}${NC}"
-
-    if [ "$is_laravel" = true ]; then
-        echo -e "${YELLOW}💡 Laravel Tips:${NC}"
-        echo "   • Configure your .env file in $target_path"
-        echo "   • Run migrations: php artisan migrate"
-        echo "   • Install npm dependencies: npm install && npm run build"
-    fi
+pick_site() { # pick_site [domain] -> S_* loaded
+    local options=() name
+    if [ -n "${1:-}" ]; then load_site "$1"; return; fi
+    for name in $(list_sites); do options+=("$name|$name"); done
+    [ ${#options[@]} -gt 0 ] || die "No sites yet. Create one with: sudo site-manager new"
+    interactive || die "Say which site, for example: site-manager list"
+    choose "Which site?" 1 "${options[@]}"
+    load_site "$REPLY"
 }
 
-
-clone_project() {
-    local CURRENT_USER
-    CURRENT_USER=$(get_current_user)
-
-    echo -e "${YELLOW}Cloning Project from GitHub${NC}"
-
-    # Get and validate repository URL
-    while true; do
-        read -p "Git repository URL: " repo_url
-        if [ -z "$repo_url" ]; then
-            echo -e "${RED}Error: Repository URL cannot be empty${NC}"
-            continue
-        fi
-
-        # Basic URL validation
-        if [[ "$repo_url" =~ ^(https?://|git@) ]]; then
-            break
-        else
-            echo -e "${YELLOW}Warning: '$repo_url' doesn't look like a valid Git URL. Continue anyway? [y/N]${NC}"
-            read -p "" confirm
-            if [[ "$confirm" =~ ^[Yy]$ ]]; then
-                break
-            fi
-        fi
+detect_type() { # detect_type DIR -> S_type, S_public
+    local sub
+    S_type=static S_public=''
+    for sub in public web; do
+        if [ -f "$1/$sub/index.php" ] || [ -f "$1/$sub/index.html" ]; then S_public=$sub; break; fi
     done
-
-    # Get and validate domain name
-    while true; do
-        read -p "Enter domain name: " domain
-        if [ -z "$domain" ] || [ "$domain" = "exit" ]; then
-            echo -e "${RED}Error: Please enter a valid domain name${NC}"
-            continue
-        fi
-        # Basic domain validation
-        if [[ "$domain" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]] || [[ "$domain" =~ \.test$ ]] || [[ "$domain" =~ \.local$ ]]; then
-            break
-        else
-            echo -e "${YELLOW}Warning: '$domain' doesn't look like a valid domain. Continue anyway? [y/N]${NC}"
-            read -p "" confirm
-            if [[ "$confirm" =~ ^[Yy]$ ]]; then
-                break
-            fi
-        fi
-    done
-
-    # Extract project name from repository URL
-    if [[ "$repo_url" =~ git@github\.com:(.+)\.git$ ]]; then
-        # SSH URL: git@github.com:user/repo.git
-        project_name=$(echo "${BASH_REMATCH[1]}" | cut -d'/' -f2)
-    elif [[ "$repo_url" =~ https?://[^/]+/(.+)\.git$ ]]; then
-        # HTTPS URL: https://github.com/user/repo.git
-        project_name=$(echo "${BASH_REMATCH[1]}" | cut -d'/' -f2)
-    else
-        # Fallback: use basename
-        project_name=$(basename "$repo_url" .git)
-    fi
-
-    target_path="${WEB_ROOT}/${project_name}"
-
-    echo "Project name: $project_name"
-    echo "Target path: $target_path"
-
-    # Check if target directory already exists
-    if [ -d "$target_path" ]; then
-        echo -e "${YELLOW}Warning: Target directory '$target_path' already exists.${NC}"
-        read -p "Remove existing directory and continue? [y/N] " overwrite
-        if [[ "$overwrite" =~ ^[Yy]$ ]]; then
-            sudo rm -rf "$target_path"
-        else
-            echo "Operation cancelled."
-            return 1
-        fi
-    fi
-
-    # Create parent directory
-    sudo mkdir -p "$(dirname "$target_path")"
-
-    # Clone the repository
-    echo -e "\n${YELLOW}Cloning repository...${NC}"
-    if sudo -u "$CURRENT_USER" git clone "$repo_url" "$target_path"; then
-        echo -e "${GREEN}✅ Repository cloned successfully${NC}"
-    else
-        echo -e "${RED}❌ Failed to clone repository${NC}"
-        return 1
-    fi
-
-    # Set basic ownership and permissions
-    sudo chown -R "$CURRENT_USER":www-data "$target_path"
-    sudo find "$target_path" -type d -exec chmod 755 {} \;
-    sudo find "$target_path" -type f -exec chmod 644 {} \;
-
-    # Detect if it's a Laravel project
-    local is_laravel=false
-    local document_root="$target_path"
-
-    if [ -f "$target_path/artisan" ] && [ -d "$target_path/app" ] && [ -f "$target_path/composer.json" ]; then
-        is_laravel=true
-        document_root="$target_path/public"
-        echo -e "${GREEN}Laravel project detected!${NC}"
-
-        # Set Laravel-specific permissions
-        echo "Setting Laravel permissions..."
-        for dir in storage bootstrap/cache; do
-            if [ -d "$target_path/$dir" ]; then
-                sudo chown -R "$CURRENT_USER":www-data "$target_path/$dir"
-                sudo find "$target_path/$dir" -type d -exec chmod 775 {} \;
-                sudo find "$target_path/$dir" -type f -exec chmod 664 {} \;
-                sudo chmod -R g+s "$target_path/$dir"
-            fi
-        done
-
-        # Handle database directory if exists
-        if [ -d "$target_path/database" ]; then
-            sudo chown -R "$CURRENT_USER":www-data "$target_path/database"
-            sudo find "$target_path/database" -type d -exec chmod 775 {} \;
-            sudo find "$target_path/database" -type f -exec chmod 664 {} \;
-            sudo chmod -R g+s "$target_path/database"
-        fi
-
-        # Set execute permissions for artisan
-        if [ -f "$target_path/artisan" ]; then
-            sudo chmod +x "$target_path/artisan"
-        fi
-
-        # Install Composer dependencies
-        if [ -f "$target_path/composer.json" ]; then
-            echo "Installing Composer dependencies..."
-            if sudo -u "$CURRENT_USER" bash -c "cd '$target_path' && composer install --no-dev --optimize-autoloader"; then
-                echo -e "${GREEN}✅ Composer dependencies installed${NC}"
-            else
-                echo -e "${YELLOW}⚠️  Failed to install Composer dependencies${NC}"
-            fi
-        fi
-
-        # Create .env if .env.example exists
-        if [ -f "$target_path/.env.example" ] && [ ! -f "$target_path/.env" ]; then
-            echo "Creating .env file from .env.example..."
-            sudo -u "$CURRENT_USER" cp "$target_path/.env.example" "$target_path/.env"
-            sudo -u "$CURRENT_USER" bash -c "cd '$target_path' && php artisan key:generate --ansi"
-        fi
-
-        # Install NPM dependencies if package.json exists
-        if [ -f "$target_path/package.json" ]; then
-            echo "Installing NPM dependencies..."
-            if sudo -u "$CURRENT_USER" bash -c "cd '$target_path' && npm install"; then
-                echo -e "${GREEN}✅ NPM dependencies installed${NC}"
-            else
-                echo -e "${YELLOW}⚠️  Failed to install NPM dependencies${NC}"
-            fi
-        fi
-    else
-        echo "Standard project detected."
-        # Create index.php if no index file exists
-        if [ ! -f "$target_path/index.php" ] && [ ! -f "$target_path/index.html" ]; then
-            echo "Creating welcome index.php..."
-            sudo bash -c "cat > '$target_path/index.php'" <<EOL
-<?php
-echo "<html><head><title>Welcome to $domain</title><style>body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; background: #f5f5f5; }</style></head><body><h1>Project Cloned Successfully!</h1><p>Your project has been cloned from GitHub and is accessible via <strong>http://$domain</strong></p><p>For more information, visit <a href=\"https://github.com/williamug/site-manager\">Site Manager</a>.</p></body></html>";
-?>
-EOL
-            sudo chown "$CURRENT_USER":www-data "$target_path/index.php"
-            sudo chmod 644 "$target_path/index.php"
-        fi
-    fi
-
-    # Setup Nginx configuration
-    setup_nginx "$domain" "$document_root"
-
-    echo -e "${GREEN}✅ Project successfully cloned!${NC}"
-    echo -e "${GREEN}📁 Location: ${target_path}${NC}"
-    echo -e "${GREEN}🌐 URL: http://${domain}${NC}"
-
-    if [ "$is_laravel" = true ]; then
-        echo -e "${YELLOW}💡 Laravel Tips:${NC}"
-        echo "   • Configure your .env file in $target_path"
-        echo "   • Run migrations: php artisan migrate"
-        echo "   • Build assets: npm run build"
-    fi
+    if [ -f "$1/artisan" ]; then S_type=laravel S_public=public
+    elif [ -f "$1/composer.json" ] || [ -f "$1/${S_public:+$S_public/}index.php" ]; then S_type=php; fi
 }
 
-setup_nginx() {
-    local domain=$1
-    local root_path=$2
+# ----- nginx ----------------------------------------------------------------
+render_vhost() {
+    local names="$S_DOMAIN${S_aliases:+ $S_aliases}" v6=false h2_listen='' h2_line='' v
+    [ -e /proc/net/if_inet6 ] && v6=true
+    v=$(nginx -v 2>&1 | sed -nE 's#.*nginx/([0-9.]+).*#\1#p')
+    if [ -n "$v" ] && version_ge "$v" 1.25.1; then h2_line='    http2 on;'; else h2_listen=' http2'; fi
+    local acme="    location ^~ /.well-known/acme-challenge/ {
+        root $ACME_DIR;
+        default_type text/plain;
+    }"
 
-    # Validate root_path
-    if [ -z "$root_path" ]; then
-        echo -e "${RED}Error: root_path is empty!${NC}"
-        return 1
-    fi
-
-    # Validate that the root path exists
-    if [ ! -d "$root_path" ]; then
-        echo -e "${RED}Error: root_path '$root_path' does not exist!${NC}"
-        return 1
-    fi
-
-    echo -e "\n${YELLOW}Setting up Nginx configuration for ${domain}${NC}"
-    echo "Document root: ${root_path}"
-
-    cat << EOF | sudo tee "${NGINX_DIR}/sites-available/${domain}" > /dev/null
-server {
-    listen 80;
-    server_name ${domain};
-    root ${root_path};
-
-    add_header X-Frame-Options "SAMEORIGIN";
-    add_header X-XSS-Protection "1; mode=block";
-    add_header X-Content-Type-Options "nosniff";
-
-    index index.html index.htm index.php;
-
-    charset utf-8;
-
+    echo "$MARKER from $SITES_DIR/$S_DOMAIN - edits here are overwritten."
+    echo "# Put your own rules in $NGINX_DIR/site-manager/$S_DOMAIN/*.conf"
+    echo "server {"
+    echo "    listen 80;"
+    [ "$v6" = true ] && echo "    listen [::]:80;"
+    echo "    server_name $names;"
+    if [ "$S_ssl" != none ]; then
+        cat <<CONF
+$acme
     location / {
-        try_files \$uri \$uri/ /index.php?\$query_string;
+        return 301 https://\$host\$request_uri;
     }
-
-    location = /favicon.ico { access_log off; log_not_found off; }
-    location = /robots.txt  { access_log off; log_not_found off; }
-
-    error_page 404 /index.php;
-
-    location ~ \.php$ {
-        fastcgi_pass unix:/var/run/php/php$(get_php_version)-fpm.sock;
-        fastcgi_index index.php;
-        fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
-        include fastcgi_params;
-    }
-
-    location ~ /\.(?!well-known).* {
-        deny all;
-    }
-
-    access_log /var/log/nginx/${domain}-access.log;
-    error_log /var/log/nginx/${domain}-error.log;
-}
-EOF
-
-    echo "✅ Nginx config created at ${NGINX_DIR}/sites-available/${domain}"
-
-    # Enable the site
-    if sudo ln -sf "${NGINX_DIR}/sites-available/${domain}" "${NGINX_DIR}/sites-enabled/${domain}"; then
-        echo "✅ Site enabled: ${NGINX_DIR}/sites-enabled/${domain}"
-    else
-        echo -e "${RED}❌ Failed to enable site${NC}"
-        return 1
-    fi
-
-    # Add domain to /etc/hosts
-    echo "Adding domain to /etc/hosts..."
-    if ! grep -q "127.0.0.1.*${domain}" /etc/hosts; then
-        echo "127.0.0.1 ${domain}" | sudo tee -a /etc/hosts > /dev/null
-        echo "✅ Added ${domain} to /etc/hosts"
-    else
-        echo "✅ ${domain} already exists in /etc/hosts"
-    fi
-
-    # Test and reload Nginx
-    echo "Testing Nginx configuration..."
-    if sudo nginx -t; then
-        echo "✅ Nginx configuration is valid"
-        if sudo systemctl reload nginx; then
-            echo "✅ Nginx reloaded successfully"
-        else
-            echo -e "${RED}❌ Failed to reload Nginx${NC}"
-            return 1
-        fi
-    else
-        echo -e "${RED}❌ Nginx configuration test failed${NC}"
-        return 1
-    fi
-}
-
-backup_site() {
-    local domain=$1
-    local CURRENT_USER
-    CURRENT_USER=$(get_current_user)
-
-    echo -e "${YELLOW}Creating Project Backup${NC}"
-
-    # Get backup destination
-    read -p "Enter custom backup destination (or press Enter to use default [$BACKUP_DIR]): " custom_dest
-    if [ -n "$custom_dest" ]; then
-        custom_dir="$custom_dest"
-    else
-        custom_dir="$BACKUP_DIR"
-    fi
-
-    # Create backup directory if it doesn't exist
-    if ! sudo mkdir -p "$custom_dir"; then
-        echo -e "${RED}❌ Failed to create backup directory: $custom_dir${NC}"
-        return 1
-    fi
-
-    local default_backup_name="${domain}_$(date +%Y%m%d_%H%M%S)"
-    echo -e "${YELLOW}Backup destination: ${custom_dir}/${default_backup_name}.tar.gz${NC}"
-    echo -e "Default backup name: ${default_backup_name} (press Enter to keep)\n"
-
-    read -p "Enter custom backup name [${default_backup_name}]: " backup_name
-    backup_name=${backup_name:-$default_backup_name}
-
-    local backup_dir="${custom_dir}/${backup_name}"
-    local backup_file="${backup_dir}.tar.gz"
-
-    # Check if backup file already exists
-    if [ -f "$backup_file" ]; then
-        echo -e "${YELLOW}Warning: Backup file '$backup_file' already exists.${NC}"
-        read -p "Overwrite existing backup? [y/N] " overwrite
-        if [[ ! "$overwrite" =~ ^[Yy]$ ]]; then
-            echo "Backup cancelled."
-            return 1
-        fi
-    fi
-
-    echo -e "\n${YELLOW}Select backup type (default: 1):${NC}"
-    PS3="Enter your choice (1-3): "
-    local backup_code=false
-    local backup_db=false
-    select type in "Both project code and database" "Project code only" "Database only"; do
-        case $REPLY in
-            1) backup_code=true; backup_db=true; break;;
-            2) backup_code=true; break;;
-            3) backup_db=true; break;;
-            *) echo "Using default (Both)"; backup_code=true; backup_db=true; break;;
-        esac
-    done
-
-    # Get project directory
-    read -p "Enter full path of the project directory to backup: " project_dir
-    if [ ! -d "$project_dir" ]; then
-        echo -e "${RED}❌ Project directory does not exist: $project_dir${NC}"
-        return 1
-    fi
-
-    # Create temporary backup directory
-    local temp_backup_dir="${backup_dir}_temp"
-    if ! mkdir -p "$temp_backup_dir"; then
-        echo -e "${RED}❌ Failed to create temporary backup directory${NC}"
-        return 1
-    fi
-
-    # Backup project code
-    if $backup_code; then
-        echo -e "\n${YELLOW}Backing up project files...${NC}"
-        # Use rsync to exclude common large directories
-        if rsync -av --exclude='.git' --exclude='node_modules' --exclude='vendor' --exclude='storage/logs/*' --exclude='storage/framework/cache/*' --exclude='storage/framework/sessions/*' --exclude='storage/framework/views/*' "$project_dir/" "$temp_backup_dir/$(basename "$project_dir")/"; then
-            echo -e "${GREEN}✅ Project files backed up successfully${NC}"
-        else
-            echo -e "${RED}❌ Failed to backup project files${NC}"
-            rm -rf "$temp_backup_dir"
-            return 1
-        fi
-    fi
-
-    # Backup database
-    if $backup_db; then
-        echo -e "\n${YELLOW}Backing up database...${NC}"
-        read -p "Enter database name: " db_name
-        if [ -z "$db_name" ]; then
-            echo -e "${YELLOW}⚠️  No database name provided, skipping database backup${NC}"
-        else
-            read -p "Enter database user: " db_user
-            read -s -p "Enter database password: " db_pass
-            echo ""
-
-            if [ -n "$db_user" ] && [ -n "$db_pass" ]; then
-                echo "Creating database dump..."
-                if mysqldump -u "$db_user" -p"$db_pass" "$db_name" > "$temp_backup_dir/db_dump.sql" 2>/dev/null; then
-                    echo -e "${GREEN}✅ Database backed up successfully${NC}"
-                else
-                    echo -e "${RED}❌ Failed to backup database${NC}"
-                    echo -e "${YELLOW}⚠️  Continuing with project files backup only...${NC}"
-                fi
-            else
-                echo -e "${YELLOW}⚠️  Database credentials not provided, skipping database backup${NC}"
-            fi
-        fi
-    fi
-
-    # Create final backup archive
-    echo -e "\n${YELLOW}Creating backup archive...${NC}"
-    if tar -czf "$backup_file" -C "$(dirname "$temp_backup_dir")" "$(basename "$temp_backup_dir")" 2>/dev/null; then
-        # Clean up temporary directory
-        rm -rf "$temp_backup_dir"
-
-        # Get backup file size
-        local backup_size=$(du -h "$backup_file" | cut -f1)
-
-        echo -e "${GREEN}✅ Backup created successfully!${NC}"
-        echo -e "${GREEN}📁 Location: $backup_file${NC}"
-        echo -e "${GREEN}📦 Size: $backup_size${NC}"
-        echo -e "\n${BLUE}💡 To restore this backup, run:${NC}"
-        echo -e "   sudo site-manager restore $backup_file"
-    else
-        echo -e "${RED}❌ Failed to create backup archive${NC}"
-        rm -rf "$temp_backup_dir"
-        return 1
-    fi
-}
-
-restore_site() {
-    local backup_file=$1
-    local CURRENT_USER
-    CURRENT_USER=$(get_current_user)
-
-    echo -e "${YELLOW}Restoring Project from Backup${NC}"
-
-    # Validate backup file
-    if [ ! -f "$backup_file" ]; then
-        echo -e "${RED}❌ Backup file does not exist: $backup_file${NC}"
-        return 1
-    fi
-
-    # Get domain for restored site
-    read -p "Enter domain name for restored site: " restore_domain
-    if [ -z "$restore_domain" ]; then
-        echo -e "${RED}❌ Domain name is required for restoration${NC}"
-        return 1
-    fi
-
-    echo -e "\n${YELLOW}Restoring from: ${backup_file}${NC}"
-
-    # Create temporary extraction directory
-    local temp_extract_dir="/tmp/site_manager_restore_$$"
-    mkdir -p "$temp_extract_dir"
-
-    # Extract backup
-    echo "Extracting backup archive..."
-    if [[ "$backup_file" == *.tar.gz ]]; then
-        if tar -xzf "$backup_file" -C "$temp_extract_dir" 2>/dev/null; then
-            echo -e "${GREEN}✅ Backup extracted successfully${NC}"
-        else
-            echo -e "${RED}❌ Failed to extract backup archive${NC}"
-            rm -rf "$temp_extract_dir"
-            return 1
-        fi
-    elif [[ "$backup_file" == *.zip ]]; then
-        if unzip -q "$backup_file" -d "$temp_extract_dir" 2>/dev/null; then
-            echo -e "${GREEN}✅ Backup extracted successfully${NC}"
-        else
-            echo -e "${RED}❌ Failed to extract backup archive${NC}"
-            rm -rf "$temp_extract_dir"
-            return 1
-        fi
-    else
-        echo -e "${RED}❌ Unsupported backup format - use .tar.gz or .zip${NC}"
-        rm -rf "$temp_extract_dir"
-        return 1
-    fi
-
-    # Find the project directory in extraction
-    local extracted_project=$(find "$temp_extract_dir" -mindepth 2 -maxdepth 2 -type d | head -1)
-    if [ -z "$extracted_project" ] || [ ! -d "$extracted_project" ]; then
-        echo -e "${RED}❌ Could not find project directory in backup${NC}"
-        rm -rf "$temp_extract_dir"
-        return 1
-    fi
-
-    local project_name=$(basename "$extracted_project")
-    local target_path="${WEB_ROOT}/${project_name}"
-
-    echo "Project name: $project_name"
-    echo "Target path: $target_path"
-
-    # Check if target already exists
-    if [ -d "$target_path" ]; then
-        echo -e "${YELLOW}Warning: Target directory '$target_path' already exists.${NC}"
-        read -p "Overwrite existing project? [y/N] " overwrite
-        if [[ "$overwrite" =~ ^[Yy]$ ]]; then
-            sudo rm -rf "$target_path"
-        else
-            echo "Restoration cancelled."
-            rm -rf "$temp_extract_dir"
-            return 1
-        fi
-    fi
-
-    # Move project to target location
-    echo "Moving project to target location..."
-    if sudo mv "$extracted_project" "$target_path"; then
-        echo -e "${GREEN}✅ Project files restored${NC}"
-    else
-        echo -e "${RED}❌ Failed to move project files${NC}"
-        rm -rf "$temp_extract_dir"
-        return 1
-    fi
-
-    # Set proper ownership and permissions
-    sudo chown -R "$CURRENT_USER":www-data "$target_path"
-    sudo find "$target_path" -type d -exec chmod 755 {} \;
-    sudo find "$target_path" -type f -exec chmod 644 {} \;
-
-    # Detect if it's a Laravel project and set appropriate document root
-    local is_laravel=false
-    local document_root="$target_path"
-
-    if [ -f "$target_path/artisan" ] && [ -d "$target_path/app" ] && [ -f "$target_path/composer.json" ]; then
-        is_laravel=true
-        document_root="$target_path/public"
-        echo -e "${GREEN}Laravel project detected!${NC}"
-
-        # Set Laravel-specific permissions
-        for dir in storage bootstrap/cache; do
-            if [ -d "$target_path/$dir" ]; then
-                sudo chown -R "$CURRENT_USER":www-data "$target_path/$dir"
-                sudo find "$target_path/$dir" -type d -exec chmod 775 {} \;
-                sudo find "$target_path/$dir" -type f -exec chmod 664 {} \;
-                sudo chmod -R g+s "$project_path/$dir"
-            fi
-        done
-
-        # Set execute permissions for artisan
-        if [ -f "$target_path/artisan" ]; then
-            sudo chmod +x "$target_path/artisan"
-        fi
-    fi
-
-    # Restore database if dump exists
-    local db_dump_file="$temp_extract_dir/$(basename "$temp_extract_dir")/db_dump.sql"
-    if [ -f "$db_dump_file" ]; then
-        echo -e "\n${YELLOW}Database dump found. Restore database? [y/N]${NC}"
-        read -p "" restore_db
-        if [[ "$restore_db" =~ ^[Yy]$ ]]; then
-            read -p "Enter database name: " db_name
-            read -p "Enter database user: " db_user
-            read -s -p "Enter database password: " db_pass
-            echo ""
-
-            if [ -n "$db_name" ] && [ -n "$db_user" ] && [ -n "$db_pass" ]; then
-                echo "Restoring database..."
-                if mysql -u "$db_user" -p"$db_pass" "$db_name" < "$db_dump_file" 2>/dev/null; then
-                    echo -e "${GREEN}✅ Database restored successfully${NC}"
-                else
-                    echo -e "${RED}❌ Failed to restore database${NC}"
-                fi
-            else
-                echo -e "${YELLOW}⚠️  Database credentials not provided, skipping database restore${NC}"
-            fi
-        fi
-    fi
-
-    # Clean up extraction directory
-    rm -rf "$temp_extract_dir"
-
-    # Setup Nginx configuration
-    setup_nginx "$restore_domain" "$document_root"
-
-    echo -e "${GREEN}✅ Project successfully restored!${NC}"
-    echo -e "${GREEN}📁 Location: ${target_path}${NC}"
-    echo -e "${GREEN}🌐 URL: http://${restore_domain}${NC}"
-
-    if [ "$is_laravel" = true ]; then
-        echo -e "${YELLOW}💡 Laravel Tips:${NC}"
-        echo "   • Check your .env file configuration"
-        echo "   • Run composer install if needed"
-        echo "   • Run migrations: php artisan migrate"
-    fi
-}
-
-setup_ssl() {
-    local domain=$1
-
-    echo -e "${YELLOW}Setting up SSL Certificate${NC}"
-
-    # Get domain if not provided - show list of available domains
-    if [ -z "$domain" ]; then
-        echo -e "\n${BLUE}Available domains:${NC}"
-
-        # Collect all domains from nginx configs
-        local count=1
-        local domains=()
-        local has_domains=false
-
-        if [ -d "/etc/nginx/sites-available" ]; then
-            for config_file in /etc/nginx/sites-available/*; do
-                if [ -f "$config_file" ] && [ "$(basename "$config_file")" != "default" ]; then
-                    local domain_name=$(basename "$config_file")
-                    domains[count]="$domain_name"
-
-                    # Check SSL status for display
-                    local ssl_status="HTTP only"
-                    local ssl_color="${YELLOW}"
-
-                    # Check if SSL is already configured
-                    if grep -q "listen 443" "$config_file" || grep -q "ssl_certificate" "$config_file"; then
-                        ssl_status="HTTPS enabled"
-                        ssl_color="${GREEN}"
-                    fi
-
-                    echo -e "  $count) $domain_name ${ssl_color}($ssl_status)${NC}"
-                    ((count++))
-                    has_domains=true
-                fi
-            done
-        fi
-
-        if [ "$has_domains" = false ]; then
-            echo -e "${RED}❌ No domains found${NC}"
-            echo -e "${YELLOW}💡 Create a site first using: sudo site-manager${NC}"
-            return 1
-        fi
-        echo ""
-
-        read -p "Select domain number (1-$((count-1))): " selection
-
-        # Check if selection is a number
-        if [[ "$selection" =~ ^[0-9]+$ ]] && [ "$selection" -ge 1 ] && [ "$selection" -lt "$count" ]; then
-            domain="${domains[$selection]}"
-        else
-            echo -e "${RED}❌ Invalid selection. Please enter a number between 1 and $((count-1))${NC}"
-            return 1
-        fi
-    fi
-
-    # Check if this is a local development domain
-    if [[ "$domain" =~ \.(test|local|dev)$ ]] || [[ "$domain" =~ ^localhost ]]; then
-        echo -e "\n${BLUE}🏠 Local development domain detected: $domain${NC}"
-        echo -e "${YELLOW}Using self-signed SSL certificate (Let's Encrypt cannot be used for local domains)${NC}"
-
-        read -p "Create self-signed SSL certificate for $domain? [Y/n] " create_selfsigned
-        if [[ "$create_selfsigned" =~ ^[Nn]$ ]]; then
-            echo "SSL setup cancelled."
-            return 0
-        fi
-
-        setup_selfsigned_ssl "$domain"
-        return $?
-    fi
-
-    # For public domains, continue with Let's Encrypt...
-    echo -e "\n${BLUE}🌐 Public domain detected: $domain${NC}"
-    echo -e "${YELLOW}Setting up Let's Encrypt SSL certificate...${NC}"
-
-    # Check if certbot is installed
-    if ! command -v certbot &>/dev/null; then
-        echo -e "${YELLOW}Installing Certbot and Nginx plugin...${NC}"
-        if sudo apt update && sudo apt install -y certbot python3-certbot-nginx; then
-            echo -e "${GREEN}✅ Certbot installed successfully${NC}"
-        else
-            echo -e "${RED}❌ Failed to install Certbot${NC}"
-            return 1
-        fi
-    else
-        echo -e "${GREEN}✅ Certbot is already installed${NC}"
-    fi
-
-    # Prompt for email (required for Let's Encrypt)
-    echo -e "\n${YELLOW}Let's Encrypt requires an email address for certificate registration${NC}"
-    echo -e "${BLUE}This email will be used for:${NC}"
-    echo "• Certificate expiry notifications"
-    echo "• Important security updates"
-    echo "• Account recovery"
-
-    while true; do
-        read -p "Enter your email address: " email
-        if [ -z "$email" ]; then
-            read -p "Skip email registration? [y/N] " skip_email
-            if [[ "$skip_email" =~ ^[Yy]$ ]]; then
-                email_flag="--register-unsafely-without-email"
-                break
-            else
-                echo -e "${RED}Email address is required${NC}"
-                continue
-            fi
-        elif [[ "$email" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
-            email_flag="--email $email"
-            break
-        else
-            echo -e "${RED}Please enter a valid email address${NC}"
-        fi
-    done
-
-    # Test nginx configuration before proceeding
-    echo -e "\n${YELLOW}Testing Nginx configuration...${NC}"
-    if ! sudo nginx -t; then
-        echo -e "${RED}❌ Nginx configuration test failed${NC}"
-        echo -e "${YELLOW}Please fix nginx configuration before setting up SSL${NC}"
-        return 1
-    fi
-
-    # Check if domain is accessible (optional but recommended)
-    echo -e "${YELLOW}Checking domain accessibility...${NC}"
-    if curl -s --connect-timeout 5 "http://$domain" > /dev/null; then
-        echo -e "${GREEN}✅ Domain is accessible${NC}"
-    else
-        echo -e "${YELLOW}⚠️  Warning: Domain might not be accessible from the internet${NC}"
-        echo -e "${BLUE}For Let's Encrypt to work, your domain must be:${NC}"
-        echo "• Pointing to this server's public IP"
-        echo "• Accessible from the internet on port 80"
-
-        read -p "Continue anyway? [y/N] " continue_ssl
-        if [[ ! "$continue_ssl" =~ ^[Yy]$ ]]; then
-            echo "SSL setup cancelled."
-            return 1
-        fi
-    fi
-
-    # Request SSL certificate
-    echo -e "\n${YELLOW}Requesting SSL certificate for $domain...${NC}"
-    local certbot_cmd="sudo certbot --nginx -d $domain $email_flag --agree-tos --non-interactive"
-
-    # Add staging flag for testing (uncomment for testing)
-    # certbot_cmd="$certbot_cmd --staging"
-
-    echo "Running: $certbot_cmd"
-    if $certbot_cmd; then
-        echo -e "${GREEN}✅ SSL certificate installed successfully!${NC}"
-
-        # Reload nginx to ensure new config is active
-        if sudo systemctl reload nginx; then
-            echo -e "${GREEN}✅ Nginx reloaded successfully${NC}"
-        else
-            echo -e "${YELLOW}⚠️  Warning: Failed to reload Nginx${NC}"
-        fi
-
-        # Test HTTPS
-        echo -e "\n${YELLOW}Testing HTTPS connection...${NC}"
-        if curl -s --connect-timeout 5 "https://$domain" > /dev/null; then
-            echo -e "${GREEN}✅ HTTPS is working correctly${NC}"
-        else
-            echo -e "${YELLOW}⚠️  HTTPS test failed - certificate might still be propagating${NC}"
-        fi
-
-        echo -e "\n${GREEN}🎉 SSL setup completed successfully!${NC}"
-        echo -e "${BLUE}💡 Important Information:${NC}"
-        echo -e "• Your site is now available at: https://$domain"
-        echo -e "• HTTP traffic will be automatically redirected to HTTPS"
-        echo -e "• Certificate will auto-renew (Let's Encrypt handles this)"
-        echo -e "• You can test renewal with: sudo certbot renew --dry-run"
-
-    else
-        echo -e "${RED}❌ Failed to obtain SSL certificate${NC}"
-        echo -e "${BLUE}💡 Common issues:${NC}"
-        echo "• Domain not pointing to this server"
-        echo "• Firewall blocking port 80/443"
-        echo "• Domain not accessible from internet"
-        echo "• Rate limiting (try again later)"
-
-        # Check certbot logs for more details
-        echo -e "\n${YELLOW}Check certbot logs for details:${NC}"
-        echo "  sudo tail -f /var/log/letsencrypt/letsencrypt.log"
-
-        return 1
-    fi
-}
-
-setup_selfsigned_ssl() {
-    local domain=$1
-    local cert_dir="/etc/ssl/site-manager"
-    local nginx_config="/etc/nginx/sites-available/$domain"
-
-    echo -e "${YELLOW}Creating self-signed SSL certificate for $domain...${NC}"
-
-    # Create certificate directory
-    sudo mkdir -p "$cert_dir"
-
-    # Generate private key
-    echo "Generating private key..."
-    if sudo openssl genrsa -out "$cert_dir/$domain.key" 2048 2>/dev/null; then
-        echo -e "${GREEN}✅ Private key generated${NC}"
-    else
-        echo -e "${RED}❌ Failed to generate private key${NC}"
-        return 1
-    fi
-
-    # Create certificate configuration
-    echo "Creating certificate configuration..."
-    cat << EOF | sudo tee "$cert_dir/$domain.conf" > /dev/null
-[req]
-default_bits = 2048
-prompt = no
-default_md = sha256
-distinguished_name = dn
-req_extensions = v3_req
-
-[dn]
-C=US
-ST=Local
-L=Local
-O=Site Manager
-OU=Development
-CN=$domain
-
-[v3_req]
-basicConstraints = CA:FALSE
-keyUsage = nonRepudiation, digitalSignature, keyEncipherment
-subjectAltName = @alt_names
-
-[alt_names]
-DNS.1 = $domain
-DNS.2 = *.$domain
-EOF
-
-    # Generate certificate
-    echo "Generating self-signed certificate..."
-    if sudo openssl req -new -x509 -key "$cert_dir/$domain.key" -out "$cert_dir/$domain.crt" -days 3650 -config "$cert_dir/$domain.conf" -extensions v3_req 2>/dev/null; then
-        echo -e "${GREEN}✅ Self-signed certificate generated (valid for 10 years)${NC}"
-    else
-        echo -e "${RED}❌ Failed to generate certificate${NC}"
-        return 1
-    fi
-
-    # Set proper permissions
-    sudo chmod 600 "$cert_dir/$domain.key"
-    sudo chmod 644 "$cert_dir/$domain.crt"
-
-    # Backup existing nginx config
-    echo "Backing up Nginx configuration..."
-    sudo cp "$nginx_config" "$nginx_config.backup.$(date +%Y%m%d_%H%M%S)"
-
-    # Get document root from existing config
-    local document_root=$(grep -m1 "root " "$nginx_config" | awk '{print $2}' | tr -d ';')
-
-    if [ -z "$document_root" ]; then
-        echo -e "${RED}❌ Could not determine document root from existing config${NC}"
-        return 1
-    fi
-
-    # Create SSL-enabled Nginx configuration
-    echo "Creating SSL-enabled Nginx configuration..."
-    cat << EOF | sudo tee "$nginx_config" > /dev/null
-server {
-    listen 80;
-    server_name $domain;
-    return 301 https://\$server_name\$request_uri;
 }
 
 server {
-    listen 443 ssl http2;
-    server_name $domain;
-    root $document_root;
-
-    # SSL Configuration
-    ssl_certificate $cert_dir/$domain.crt;
-    ssl_certificate_key $cert_dir/$domain.key;
+    listen 443 ssl$h2_listen;
+CONF
+        [ "$v6" = true ] && echo "    listen [::]:443 ssl$h2_listen;"
+        [ -n "$h2_line" ] && echo "$h2_line"
+        cat <<CONF
+    server_name $names;
+    ssl_certificate $S_cert;
+    ssl_certificate_key $S_key;
     ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384;
-    ssl_prefer_server_ciphers off;
     ssl_session_cache shared:SSL:10m;
-    ssl_session_timeout 10m;
+    ssl_session_timeout 1d;
+CONF
+    fi
+    cat <<CONF
 
-    # Security headers
-    add_header X-Frame-Options "SAMEORIGIN" always;
-    add_header X-XSS-Protection "1; mode=block" always;
-    add_header X-Content-Type-Options "nosniff" always;
-    add_header Referrer-Policy "no-referrer-when-downgrade" always;
-    add_header Content-Security-Policy "default-src 'self' http: https: data: blob: 'unsafe-inline'" always;
-    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
-
-    index index.html index.htm index.php;
+    root $(site_root);
+    index $([ "$S_type" = static ] && echo "index.html index.htm" || echo "index.php index.html index.htm");
     charset utf-8;
+    client_max_body_size 64M;
 
-    location / {
-        try_files \$uri \$uri/ /index.php?\$query_string;
-    }
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 
+$acme
     location = /favicon.ico { access_log off; log_not_found off; }
     location = /robots.txt  { access_log off; log_not_found off; }
+    location ~ /\\.(?!well-known) { deny all; }
 
-    error_page 404 /index.php;
-
-    location ~ \.php$ {
-        fastcgi_pass unix:/var/run/php/php$(get_php_version)-fpm.sock;
+CONF
+    if [ "$S_type" = static ]; then
+        echo "    location / { try_files \$uri \$uri/ =404; }"
+    else
+        cat <<CONF
+    location / { try_files \$uri \$uri/ /index.php?\$query_string; }
+    location ~ \\.php\$ {
+        try_files \$uri =404;
+        include fastcgi_params;
+        fastcgi_pass unix:/run/php/php$S_php-fpm.sock;
         fastcgi_index index.php;
         fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
-        include fastcgi_params;
-        fastcgi_param HTTPS on;
+        fastcgi_param DOCUMENT_ROOT \$realpath_root;
     }
+CONF
+    fi
+    cat <<CONF
 
-    location ~ /\.(?!well-known).* {
-        deny all;
-    }
-
-    access_log /var/log/nginx/$domain-access.log;
-    error_log /var/log/nginx/$domain-error.log;
+    include $NGINX_DIR/site-manager/$S_DOMAIN/*.conf;
+    access_log /var/log/nginx/$S_DOMAIN-access.log;
+    error_log /var/log/nginx/$S_DOMAIN-error.log;
 }
-EOF
-
-    # Test nginx configuration
-    echo "Testing Nginx configuration..."
-    if sudo nginx -t; then
-        echo -e "${GREEN}✅ Nginx configuration is valid${NC}"
-
-        # Reload nginx
-        if sudo systemctl reload nginx; then
-            echo -e "${GREEN}✅ Nginx reloaded successfully${NC}"
-        else
-            echo -e "${RED}❌ Failed to reload Nginx${NC}"
-            return 1
-        fi
-    else
-        echo -e "${RED}❌ Nginx configuration test failed${NC}"
-        echo "Restoring backup configuration..."
-        sudo cp "$nginx_config.backup.$(date +%Y%m%d_%H%M%S)" "$nginx_config"
-        return 1
-    fi
-
-    # Test HTTPS
-    echo -e "\n${YELLOW}Testing HTTPS connection...${NC}"
-    if curl -k -s --connect-timeout 5 "https://$domain" > /dev/null; then
-        echo -e "${GREEN}✅ HTTPS is working correctly${NC}"
-    else
-        echo -e "${YELLOW}⚠️  HTTPS test failed${NC}"
-    fi
-
-    echo -e "\n${GREEN}🎉 Self-signed SSL setup completed successfully!${NC}"
-    echo -e "${BLUE}💡 Important Information:${NC}"
-    echo -e "• Your site is now available at: https://$domain"
-    echo -e "• HTTP traffic is automatically redirected to HTTPS"
-    echo -e "• Certificate is valid for 10 years"
-    echo -e "• ${YELLOW}Browser will show 'Not Secure' warning (this is normal for self-signed certificates)${NC}"
-
-    echo -e "\n${YELLOW}💡 How to trust the certificate (optional):${NC}"
-    echo -e "${BLUE}Chrome/Edge:${NC}"
-    echo "  1. Visit https://$domain"
-    echo "  2. Click 'Advanced' → 'Proceed to $domain (unsafe)'"
-    echo "  3. Or add certificate to system trust store"
-
-    echo -e "\n${BLUE}Firefox:${NC}"
-    echo "  1. Visit https://$domain"
-    echo "  2. Click 'Advanced' → 'Accept the Risk and Continue'"
-
-    echo -e "\n${BLUE}System-wide trust (Ubuntu/Debian):${NC}"
-    echo "  sudo cp $cert_dir/$domain.crt /usr/local/share/ca-certificates/"
-    echo "  sudo update-ca-certificates"
-
-    echo -e "\n${GREEN}🔧 Certificate Details:${NC}"
-    echo "  • Certificate: $cert_dir/$domain.crt"
-    echo "  • Private Key: $cert_dir/$domain.key"
-    echo "  • Configuration: $cert_dir/$domain.conf"
-
-    echo -e "\n${YELLOW}💡 Perfect for:${NC}"
-    echo "  • Laravel development with HTTPS"
-    echo "  • Testing SSL/TLS features locally"
-    echo "  • API development requiring HTTPS"
-    echo "  • PWA development (requires HTTPS)"
+CONF
 }
 
-update_ssl() {
-    local domain=$1
-    local CURRENT_USER
-    CURRENT_USER=$(get_current_user)
-
-    echo -e "${YELLOW}Update/Renew SSL Certificate${NC}"
-
-    # Get domain if not provided
-    if [ -z "$domain" ]; then
-        echo -e "\n${BLUE}Available domains with SSL certificates:${NC}"
-
-        local count=1
-        local domains=()
-        local has_ssl_domains=false
-
-        # Check Let's Encrypt certificates
-        if [ -d "/etc/letsencrypt/live" ]; then
-            for cert_dir in /etc/letsencrypt/live/*; do
-                if [ -d "$cert_dir" ] && [ "$(basename "$cert_dir")" != "README" ]; then
-                    local domain_name=$(basename "$cert_dir")
-                    domains[count]="$domain_name"
-
-                    # Check certificate expiry
-                    local cert_file="$cert_dir/cert.pem"
-                    if [ -f "$cert_file" ]; then
-                        local expiry_date=$(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2)
-                        local days_left=$(( ($(date -d "$expiry_date" +%s) - $(date +%s)) / 86400 ))
-
-                        if [ $days_left -lt 30 ]; then
-                            echo "  $count) $domain_name ${RED}(Let's Encrypt - expires in $days_left days)${NC}"
-                        elif [ $days_left -lt 60 ]; then
-                            echo "  $count) $domain_name ${YELLOW}(Let's Encrypt - expires in $days_left days)${NC}"
-                        else
-                            echo "  $count) $domain_name ${GREEN}(Let's Encrypt - expires in $days_left days)${NC}"
-                        fi
-                    else
-                        echo "  $count) $domain_name ${YELLOW}(Let's Encrypt - unable to check expiry)${NC}"
-                    fi
-                    ((count++))
-                    has_ssl_domains=true
-                fi
-            done
-        fi
-
-        # Check self-signed certificates
-        if [ -d "/etc/ssl/site-manager" ]; then
-            for cert_file in /etc/ssl/site-manager/*.crt; do
-                if [ -f "$cert_file" ]; then
-                    local domain_name=$(basename "$cert_file" .crt)
-
-                    # Check if this domain is already listed (Let's Encrypt takes precedence)
-                    local already_listed=false
-                    for i in "${!domains[@]}"; do
-                        if [ "${domains[$i]}" = "$domain_name" ]; then
-                            already_listed=true
-                            break
-                        fi
-                    done
-
-                    # If not already listed, add it
-                    if [ "$already_listed" = false ]; then
-                        domains[count]="$domain_name"
-
-                        local expiry_date=$(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2)
-                        local days_left=$(( ($(date -d "$expiry_date" +%s) - $(date +%s)) / 86400 ))
-
-                        if [ $days_left -lt 0 ]; then
-                            echo "  $count) $domain_name ${RED}(Self-signed - EXPIRED)${NC}"
-                        elif [ $days_left -lt 365 ]; then
-                            echo "  $count) $domain_name ${YELLOW}(Self-signed - expires in $days_left days)${NC}"
-                        else
-                            echo "  $count) $domain_name ${GREEN}(Self-signed - expires in $days_left days)${NC}"
-                        fi
-                        ((count++))
-                        has_ssl_domains=true
-                    fi
-                fi
-            done
-        fi
-
-        # Check Nginx configurations for SSL-enabled domains without certificates
-        if [ -d "/etc/nginx/sites-available" ]; then
-            for config_file in /etc/nginx/sites-available/*; do
-                if [ -f "$config_file" ] && [ "$(basename "$config_file")" != "default" ]; then
-                    local domain_name=$(basename "$config_file")
-
-                    # Check if this domain has SSL configured in nginx but no certificate found yet
-                    if grep -q "listen 443" "$config_file" || grep -q "ssl_certificate" "$config_file"; then
-                        # Check if this domain is already listed
-                        local already_listed=false
-                        for i in "${!domains[@]}"; do
-                            if [ "${domains[$i]}" = "$domain_name" ]; then
-                                already_listed=true
-                                break
-                            fi
-                        done
-
-                        # If not already listed, add it with a warning
-                        if [ "$already_listed" = false ]; then
-                            domains[count]="$domain_name"
-                            echo "  $count) $domain_name ${YELLOW}(SSL configured but certificate missing)${NC}"
-                            ((count++))
-                            has_ssl_domains=true
-                        fi
-                    fi
-                fi
-            done
-        fi
-
-        if [ "$has_ssl_domains" = false ]; then
-            echo -e "${RED}❌ No SSL certificates found${NC}"
-            echo -e "${YELLOW}💡 To set up SSL for a domain, use: sudo site-manager ssl <domain>${NC}"
-            return 1
-        fi
-
-        echo -e "\n${YELLOW}Select a domain or enter domain name:${NC}"
-        read -p "Enter domain number (1-$((count-1))) or domain name: " selection
-
-        # Check if selection is a number
-        if [[ "$selection" =~ ^[0-9]+$ ]] && [ "$selection" -ge 1 ] && [ "$selection" -lt "$count" ]; then
-            domain="${domains[$selection]}"
-        else
-            domain="$selection"
-        fi
-    else
-        read -p "Enter domain name: " domain
-    fi
-
-    # Validate domain
-    if [ -z "$domain" ]; then
-        echo -e "${RED}❌ Domain name is required${NC}"
-        return 1
-    fi
-
-    # Check what type of certificate exists for this domain
-    local has_letsencrypt=false
-    local has_selfsigned=false
-    local cert_type=""
-
-    if [ -d "/etc/letsencrypt/live/$domain" ] && [ -f "/etc/letsencrypt/live/$domain/cert.pem" ]; then
-        has_letsencrypt=true
-        cert_type="Let's Encrypt"
-    elif [ -f "/etc/ssl/site-manager/$domain.crt" ]; then
-        has_selfsigned=true
-        cert_type="Self-signed"
-    fi
-
-    # If no certificate found, inform user
-    if [ "$has_letsencrypt" = false ] && [ "$has_selfsigned" = false ]; then
-        echo -e "${RED}❌ No SSL certificate found for domain: $domain${NC}"
-        echo -e "${YELLOW}💡 Use 'Setup SSL' to create a new certificate${NC}"
-        return 1
-    fi
-
-    # Display current certificate information based on type
-    echo -e "\n${BLUE}Current certificate information for $domain:${NC}"
-    echo -e "Certificate Type: ${GREEN}$cert_type${NC}"
-
-    if [ "$has_letsencrypt" = true ]; then
-        local cert_file="/etc/letsencrypt/live/$domain/cert.pem"
-
-        local issuer=$(openssl x509 -in "$cert_file" -noout -issuer | sed 's/.*CN=\([^,]*\).*/\1/')
-        local subject=$(openssl x509 -in "$cert_file" -noout -subject | sed 's/.*CN=\([^,]*\).*/\1/')
-        local not_before=$(openssl x509 -in "$cert_file" -noout -startdate | cut -d= -f2)
-        local not_after=$(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2)
-        local days_left=$(( ($(date -d "$not_after" +%s) - $(date +%s)) / 86400 ))
-
-        echo "  Subject: $subject"
-        echo "  Issuer: $issuer"
-        echo "  Valid from: $not_before"
-        echo "  Valid until: $not_after"
-
-        if [ $days_left -lt 0 ]; then
-            echo -e "  Status: ${RED}❌ EXPIRED ($((0 - days_left)) days ago)${NC}"
-        elif [ $days_left -lt 7 ]; then
-            echo -e "  Status: ${RED}⚠️  CRITICAL - Expires in $days_left days${NC}"
-        elif [ $days_left -lt 30 ]; then
-            echo -e "  Status: ${YELLOW}⚠️  WARNING - Expires in $days_left days${NC}"
-        else
-            echo -e "  Status: ${GREEN}✅ Valid for $days_left more days${NC}"
-        fi
-
-        # Show Let's Encrypt specific options
-        echo -e "\n${YELLOW}What would you like to do?${NC}"
-        echo "1) Renew certificate (recommended for expiring certs)"
-        echo "2) Force certificate renewal (recreate certificate)"
-        echo "3) Test certificate renewal (dry run)"
-        echo "4) Expand certificate (add more domains)"
-        echo "5) Check all certificates status"
-        echo "6) Cancel"
-
-        read -p "Select option [1-6]: " ssl_choice
-
-        case $ssl_choice in
-            1)
-                echo -e "\n${YELLOW}Renewing SSL certificate for $domain...${NC}"
-                renew_certificate "$domain"
-                ;;
-            2)
-                echo -e "\n${YELLOW}Force renewing SSL certificate for $domain...${NC}"
-                force_renew_certificate "$domain"
-                ;;
-            3)
-                echo -e "\n${YELLOW}Testing certificate renewal (dry run)...${NC}"
-                test_certificate_renewal "$domain"
-                ;;
-            4)
-                echo -e "\n${YELLOW}Expanding certificate to include more domains...${NC}"
-                expand_certificate "$domain"
-                ;;
-            5)
-                echo -e "\n${YELLOW}Checking all certificates status...${NC}"
-                check_all_certificates
-                ;;
-            6)
-                echo "Operation cancelled."
-                return 0
-                ;;
-            *)
-                echo -e "${RED}❌ Invalid option${NC}"
-                return 1
-                ;;
-        esac
-
-    elif [ "$has_selfsigned" = true ]; then
-        local cert_file="/etc/ssl/site-manager/$domain.crt"
-
-        local issuer=$(openssl x509 -in "$cert_file" -noout -issuer | sed 's/issuer=//')
-        local subject=$(openssl x509 -in "$cert_file" -noout -subject | sed 's/subject=//')
-        local not_before=$(openssl x509 -in "$cert_file" -noout -startdate | cut -d= -f2)
-        local not_after=$(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2)
-        local days_left=$(( ($(date -d "$not_after" +%s) - $(date +%s)) / 86400 ))
-
-        echo "  Subject: $subject"
-        echo "  Issuer: $issuer"
-        echo "  Valid from: $not_before"
-        echo "  Valid until: $not_after"
-
-        if [ $days_left -lt 0 ]; then
-            echo -e "  Status: ${RED}❌ EXPIRED ($((0 - days_left)) days ago)${NC}"
-        elif [ $days_left -lt 365 ]; then
-            echo -e "  Status: ${YELLOW}⚠️  Expires in $days_left days${NC}"
-        else
-            echo -e "  Status: ${GREEN}✅ Valid for $days_left more days${NC}"
-        fi
-
-        # Show self-signed certificate specific options
-        echo -e "\n${YELLOW}What would you like to do with the self-signed certificate?${NC}"
-        echo "1) Recreate self-signed certificate (extend validity)"
-        echo "2) Replace with Let's Encrypt certificate (if public domain)"
-        echo "3) Check certificate details"
-        echo "4) Check all certificates status"
-        echo "5) Cancel"
-
-        read -p "Select option [1-5]: " ssl_choice
-
-        case $ssl_choice in
-            1)
-                echo -e "\n${YELLOW}Recreating self-signed certificate for $domain...${NC}"
-                recreate_selfsigned_certificate "$domain"
-                ;;
-            2)
-                echo -e "\n${YELLOW}Replacing with Let's Encrypt certificate...${NC}"
-                replace_with_letsencrypt "$domain"
-                ;;
-            3)
-                echo -e "\n${YELLOW}Certificate details for $domain:${NC}"
-                openssl x509 -in "$cert_file" -text -noout | head -20
-                ;;
-            4)
-                echo -e "\n${YELLOW}Checking all certificates status...${NC}"
-                check_all_certificates
-                ;;
-            5)
-                echo "Operation cancelled."
-                return 0
-                ;;
-            *)
-                echo -e "${RED}❌ Invalid option${NC}"
-                return 1
-                ;;
-        esac
-    fi
+# A reload returns before nginx has switched over, so wait for the new site.
+wait_until_live() {
+    local i
+    sleep 1
+    for i in 1 2 3 4 5 6 7 8; do
+        acme_reachable "$S_DOMAIN" --resolve "$S_DOMAIN:80:127.0.0.1" && return 0
+        sleep 0.5
+    done
+    return 0
 }
 
-# Function to recreate self-signed certificate
-recreate_selfsigned_certificate() {
-    local domain=$1
-
-    echo -e "${YELLOW}Recreating self-signed certificate for $domain...${NC}"
-
-    # Backup existing certificate
-    local backup_dir="/etc/ssl/site-manager/backup"
-    sudo mkdir -p "$backup_dir"
-
-    if [ -f "/etc/ssl/site-manager/$domain.crt" ]; then
-        local backup_name="${domain}_$(date +%Y%m%d_%H%M%S)"
-        sudo cp "/etc/ssl/site-manager/$domain.crt" "$backup_dir/${backup_name}.crt"
-        sudo cp "/etc/ssl/site-manager/$domain.key" "$backup_dir/${backup_name}.key" 2>/dev/null || true
-        echo -e "${GREEN}✅ Backed up existing certificate${NC}"
+# Write the configuration, test it, and put the old one back if nginx rejects it.
+apply_site() {
+    local file="$NGINX_DIR/sites-available/$S_DOMAIN" link="$NGINX_DIR/sites-enabled/$S_DOMAIN" old="" out
+    if [[ "$(site_root)" =~ [[:space:]\;\{\}\"\'\$] ]]; then err "The folder name has characters nginx cannot use: $(site_root)"; return 1; fi
+    if [ -f "$file" ]; then
+        old="$STATE_DIR/nginx-old/$S_DOMAIN.$(date +%Y%m%d-%H%M%S)"
+        run mkdir -p "$STATE_DIR/nginx-old" && run cp -p "$file" "$old" || return 1
+        grep -qF "$MARKER" "$file" || warn "Replacing a config not made by this version; the old one is saved at $old"
     fi
-
-    # Recreate the certificate (this will overwrite the existing one)
-    if setup_selfsigned_ssl "$domain"; then
-        echo -e "${GREEN}✅ Self-signed certificate recreated successfully!${NC}"
-        echo -e "${BLUE}💡 Certificate is now valid for another 10 years${NC}"
-    else
-        echo -e "${RED}❌ Failed to recreate self-signed certificate${NC}"
-        return 1
-    fi
+    run mkdir -p "$NGINX_DIR/site-manager/$S_DOMAIN" "$NGINX_DIR/sites-enabled" "$ACME_DIR" || return 1
+    render_vhost | write_file "$file" || return 1
+    run ln -sfn "$file" "$link" || return 1
+    [ "$DRY" = true ] && { save_site; return; }
+    if out=$(nginx -t 2>&1) && svc reload nginx; then wait_until_live; save_site; return; fi
+    err "Nginx rejected the configuration; undoing the change"
+    printf '%s\n' "$out" | sed 's/^/    /' >&2
+    if [ -n "$old" ]; then cp -p "$old" "$file"; else rm -f "$file" "$link"; fi
+    nginx -t >/dev/null 2>&1 && svc reload nginx
+    return 1
 }
 
-# Function to replace self-signed with Let's Encrypt
-replace_with_letsencrypt() {
-    local domain=$1
-
-    echo -e "${YELLOW}Replacing self-signed certificate with Let's Encrypt for $domain...${NC}"
-
-    # Check if this is a public domain
-    if [[ "$domain" =~ \.(test|local|dev)$ ]] || [[ "$domain" =~ ^localhost ]]; then
-        echo -e "${RED}❌ Cannot use Let's Encrypt for local domains like $domain${NC}"
-        echo -e "${YELLOW}💡 Let's Encrypt only works with public domains accessible from the internet${NC}"
-        echo -e "${BLUE}Local domains (.test, .local, .dev, localhost) must use self-signed certificates${NC}"
-        return 1
-    fi
-
-    echo -e "${BLUE}This will replace your self-signed certificate with a trusted Let's Encrypt certificate${NC}"
-    echo -e "${YELLOW}Requirements:${NC}"
-    echo "• Domain must point to this server's public IP"
-    echo "• Domain must be accessible from the internet on port 80"
-    echo "• You'll need an email address for certificate registration"
-
-    read -p "Continue with Let's Encrypt setup? [y/N] " confirm
-    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-        echo "Operation cancelled."
-        return 0
-    fi
-
-    # Set up Let's Encrypt certificate (this will automatically replace the self-signed one)
-    setup_ssl "$domain"
+# ----- /etc/hosts (exact names only) ----------------------------------------
+hosts_has() { awk -v d="$1" '/^[ \t]*#/ {next} {for (i = 2; i <= NF; i++) if ($i == d) f = 1} END {exit !f}' "$HOSTS_FILE"; }
+hosts_add() {
+    hosts_has "$1" && return 0
+    if [ "$DRY" = true ]; then say "+ add $1 to $HOSTS_FILE"; return; fi
+    [ -z "$(tail -c 1 "$HOSTS_FILE")" ] || echo >> "$HOSTS_FILE"
+    echo "127.0.0.1 $1" >> "$HOSTS_FILE"
+}
+hosts_remove() {
+    local new
+    [ "$1" = localhost ] && return 0
+    hosts_has "$1" || return 0
+    if [ "$DRY" = true ]; then say "+ remove $1 from $HOSTS_FILE"; return; fi
+    new=$(awk -v d="$1" '
+        $1 != "127.0.0.1" {print; next}
+        {hit = 0; out = $1; n = 0
+         for (i = 2; i <= NF; i++) if ($i == d) hit = 1; else {out = out " " $i; n++}
+         if (!hit) print; else if (n) print out}' "$HOSTS_FILE") || return 1
+    printf '%s\n' "$new" > "$HOSTS_FILE"
 }
 
+# ----- databases ------------------------------------------------------------
+db_connect() {
+    "$(db_tool admin)" status >/dev/null 2>&1 && return 0
+    [ -n "$(db_server)" ] || { err "No database server is installed"; return 1; }
+    ask_secret "Database root password"
+    export MYSQL_PWD="$REPLY"
+    "$(db_tool admin)" status >/dev/null 2>&1 || { unset MYSQL_PWD; err "Cannot log in to the database as root"; return 1; }
+}
+db_sql() { printf '%s\n' "$1" | "$(db_tool client)" --batch --skip-column-names; }
+valid_db_name() { [[ "$1" =~ ^[A-Za-z0-9_]{1,32}$ ]]; }
+sql_quote() { # quotes held in a variable: bash versions differ on escaped ones
+    local q="'" b='\' s
+    s=${1//"$b"/"$b$b"}
+    s=${s//"$q"/$q$q}
+    printf '%s' "$q$s$q"
+}
+
+# db_create NAME USER PASSWORD  (SQL goes through stdin, never the process list)
+db_create() {
+    if ! valid_db_name "$1" || ! valid_db_name "$2"; then err "Unsupported database name or user: $1 / $2"; return 1; fi
+    if [ "$DRY" = true ]; then say "+ create database $1 and user $2"; return; fi
+    db_connect || return 1
+    db_sql "CREATE DATABASE IF NOT EXISTS \`$1\` CHARACTER SET utf8mb4;
+        CREATE USER IF NOT EXISTS '$2'@'localhost' IDENTIFIED BY $(sql_quote "$3");
+        ALTER USER '$2'@'localhost' IDENTIFIED BY $(sql_quote "$3");
+        GRANT ALL PRIVILEGES ON \`$1\`.* TO '$2'@'localhost';"
+}
+random_password() { openssl rand -hex 16; }
+
+# ----- .env files -----------------------------------------------------------
+env_get() {
+    local v
+    v=$(kv_get "$1" "$2"); v=${v%$'\r'}
+    case "$v" in \"*\") v=${v#\"}; v=${v%\"} ;; \'*\') v=${v#\'}; v=${v%\'} ;; esac
+    echo "$v"
+}
+env_set() { # keeps position, owner and mode; also fills in "# KEY=" lines
+    if [ "$DRY" = true ]; then say "+ set $2 in $1"; return; fi
+    local new
+    new=$(K="$2" V="$3" awk 'BEGIN {k = ENVIRON["K"]; v = ENVIRON["V"]}
+        {line = $0; sub(/^#[ \t]*/, "", line)}
+        !done && index(line, k "=") == 1 {print k "=" v; done = 1; next}
+        {print}
+        END {if (!done) print k "=" v}' "$1") || return 1
+    printf '%s\n' "$new" > "$1"
+}
+
+# ----- permissions ----------------------------------------------------------
+# You own the files, the web server can read them, and it can write only where
+# the app needs it. Programs such as vendor/bin/* stay executable.
 fix_permissions() {
-    local CURRENT_USER
-    CURRENT_USER=$(get_current_user)
-
-    echo -e "${YELLOW}Fix Project Permissions${NC}"
-
-    # List existing projects in /var/www
-    echo -e "\n${BLUE}Available projects in $WEB_ROOT:${NC}"
-    if [ -d "$WEB_ROOT" ] && [ "$(ls -A "$WEB_ROOT" 2>/dev/null)" ]; then
-        local count=1
-        local projects=()
-
-        # Store projects in array and display them
-        for dir in "$WEB_ROOT"/*; do
-            if [ -d "$dir" ]; then
-                local project_name=$(basename "$dir")
-                projects[count]="$project_name"
-                echo "  $count) $project_name"
-                ((count++))
-            fi
+    local dir=$1 user sub
+    user=$(owner_user)
+    run chown -Rh "$user:www-data" "$dir" && run chmod -R u=rwX,go=rX "$dir" || return 1
+    if [ -f "$dir/artisan" ]; then
+        run mkdir -p "$dir"/storage/{app/public,framework/{cache/data,sessions,views},logs} "$dir/bootstrap/cache"
+        run chmod u+x "$dir/artisan"
+        for sub in storage bootstrap/cache database; do
+            [ -d "$dir/$sub" ] || [ "$DRY" = true ] || continue
+            run chown -Rh "$user:www-data" "$dir/$sub" && run chmod -R u=rwX,g=rwX,o=rX "$dir/$sub" &&
+                run find "$dir/$sub" -type d -exec chmod g+s {} + || return 1
         done
-
-        if [ ${#projects[@]} -eq 0 ]; then
-            echo -e "${RED}❌ No projects found in $WEB_ROOT${NC}"
-            return 1
-        fi
-
-        echo -e "\n${YELLOW}Select a project or enter a custom path:${NC}"
-        read -p "Enter project number (1-$((count-1))) or full path: " selection
-
-        local project_path=""
-        local project_name=""
-
-        # Check if selection is a number
-        if [[ "$selection" =~ ^[0-9]+$ ]] && [ "$selection" -ge 1 ] && [ "$selection" -lt "$count" ]; then
-            project_name="${projects[$selection]}"
-            project_path="$WEB_ROOT/$project_name"
-        else
-            # Treat as custom path
-            project_path=$(realpath "$selection" 2>/dev/null)
-            if [ -z "$project_path" ] || [ ! -d "$project_path" ]; then
-                echo -e "${RED}❌ Invalid selection or path does not exist: $selection${NC}"
-                return 1
-            fi
-            project_name=$(basename "$project_path")
-        fi
-
-        echo "Selected project: $project_name"
-        echo "Project path: $project_path"
-
-    else
-        echo -e "${RED}❌ $WEB_ROOT directory is empty or does not exist${NC}"
-        echo -e "${YELLOW}💡 Use 'Create New Project' or 'Move Project' first${NC}"
-        return 1
     fi
+    # Keep these mode changes from showing up as edits that would block a deploy.
+    if [ -d "$dir/.git" ] && have git; then as_user "$dir" git config core.fileMode false; fi
+    for sub in "$dir"/.env "$dir"/.env.*; do
+        if [ -f "$sub" ] && [ ! -L "$sub" ]; then run chmod 640 "$sub"; fi
+    done
+    return 0
+}
 
-    # Detect project type
-    local is_laravel=false
+check_reachable() {
+    [ "$DRY" = true ] && return 0
+    runuser -u www-data -- test -r "$(site_root)" 2>/dev/null && return 0
+    warn "The web server cannot read $(site_root)"
+    hint "A parent folder blocks it, which is usual inside a home folder."
+    hint "Allow it with: sudo setfacl -m u:www-data:x $(dirname "$S_path")  (repeat for each parent)"
+}
 
-    if [ -f "$project_path/artisan" ] && [ -d "$project_path/app" ] && [ -f "$project_path/composer.json" ]; then
-        is_laravel=true
-        echo -e "${GREEN}Laravel project detected!${NC}"
-    else
-        echo "Standard PHP project detected."
+# ---------------------------------------------------------------------------
+# ssl: Let's Encrypt for public domains, a private authority for local ones
+# ---------------------------------------------------------------------------
+cert_days_left() {
+    local end
+    end=$(openssl x509 -in "$1" -noout -enddate 2>/dev/null | cut -d= -f2)
+    [ -n "$end" ] || return 1
+    echo $((($(date -d "$end" +%s) - $(date +%s)) / 86400))
+}
+
+# One local authority signs every local site, so it only has to be trusted once.
+ensure_local_ca() {
+    [ -f "$SSL_DIR/ca.crt" ] && [ -f "$SSL_DIR/ca.key" ] && return 0
+    run mkdir -p "$SSL_DIR" || return 1
+    ( umask 077 && run openssl genrsa -out "$SSL_DIR/ca.key" 2048 ) || return 1
+    printf '[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=ca\n[dn]\nO=Site Manager\nCN=Site Manager Local CA %s\n[ca]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n' \
+        "$(hostname)" | write_file "$SSL_DIR/ca.cnf" || return 1
+    run openssl req -x509 -new -sha256 -days 3650 -key "$SSL_DIR/ca.key" -config "$SSL_DIR/ca.cnf" -out "$SSL_DIR/ca.crt"
+}
+
+trust_local_ca() {
+    local user home db
+    run cp "$SSL_DIR/ca.crt" /usr/local/share/ca-certificates/site-manager-local-ca.crt && run update-ca-certificates || return 1
+    # Chrome and Firefox keep their own list for each user.
+    have certutil || apt_install libnss3-tools || return 0
+    user=$(owner_user); home=$(user_home "$user")
+    as_user / mkdir -p "$home/.pki/nssdb"
+    [ -f "$home/.pki/nssdb/cert9.db" ] || as_user / certutil -d "sql:$home/.pki/nssdb" -N --empty-password
+    for db in "$home/.pki/nssdb" "$home"/.mozilla/firefox/*/ "$home"/snap/firefox/common/.mozilla/firefox/*/; do
+        [ -f "$db/cert9.db" ] && as_user / certutil -d "sql:$db" -A -t C,, -n "Site Manager Local CA" -i "$SSL_DIR/ca.crt"
+    done
+    return 0
+}
+
+local_certificate() {
+    local base="$SSL_DIR/$S_DOMAIN" name sans="DNS:$S_DOMAIN,DNS:*.$S_DOMAIN"
+    for name in $S_aliases; do sans="$sans,DNS:$name"; done
+    ensure_local_ca || return 1
+    ( umask 077 && run openssl genrsa -out "$base.key" 2048 ) || return 1
+    printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' "$sans" |
+        write_file "$base.ext" || return 1
+    # 820 days: Apple devices refuse longer certificates.
+    run openssl req -new -sha256 -key "$base.key" -subj "/CN=${S_DOMAIN:0:64}" -out "$base.csr" &&
+        run openssl x509 -req -sha256 -days 820 -in "$base.csr" -CA "$SSL_DIR/ca.crt" -CAkey "$SSL_DIR/ca.key" \
+            -CAcreateserial -extfile "$base.ext" -out "$base.crt" || return 1
+    run rm -f "$base.csr" "$base.ext"
+}
+
+# Fetch a test file through the public address, as Let's Encrypt will.
+acme_reachable() { # acme_reachable DOMAIN [curl options]
+    local token="sm-$$-$RANDOM" body domain=$1
+    shift
+    mkdir -p "$ACME_DIR/.well-known/acme-challenge" || return 1
+    echo "$token" > "$ACME_DIR/.well-known/acme-challenge/$token"
+    body=$(curl -fsS -m 15 "$@" "http://$domain/.well-known/acme-challenge/$token" 2>/dev/null)
+    rm -f "$ACME_DIR/.well-known/acme-challenge/$token"
+    [ "$body" = "$token" ]
+}
+
+ssl_letsencrypt() {
+    local email=$1 name args=()
+    if [ -z "$email" ]; then
+        ask "Email for Let's Encrypt (blank for none)" "$(conf email)"
+        email=$REPLY
     fi
+    if [ -n "$email" ]; then
+        [[ "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || { err "Not a valid email address: $email"; return 1; }
+        conf_set email "$email"; args+=(--email "$email")
+    else
+        args+=(--register-unsafely-without-email)
+    fi
+    need_tool certbot || return 1
+    apply_site || return 1      # makes sure the challenge folder is being served
+    for name in $S_DOMAIN $S_aliases; do
+        hosts_remove "$name"    # a 127.0.0.1 entry would hide the public address
+        args+=(-d "$name")
+        if [ "$DRY" = false ] && ! acme_reachable "$name"; then
+            warn "$name does not reach this server on port 80"
+            hint "Point its DNS record here and open port 80 (also in your cloud provider's firewall)."
+            confirm "Try anyway?" n || return 1
+        fi
+    done
+    task "Get Let's Encrypt certificate for $S_DOMAIN" run certbot certonly --non-interactive --agree-tos \
+        --webroot -w "$ACME_DIR" --cert-name "$S_DOMAIN" --expand \
+        --deploy-hook "nginx -s reload" "${args[@]}" || return 1
+    S_ssl=letsencrypt S_cert="$LE_DIR/$S_DOMAIN/fullchain.pem" S_key="$LE_DIR/$S_DOMAIN/privkey.pem"
+}
 
-    echo -e "\n${YELLOW}What type of permission fix do you need?${NC}"
-    echo -e "${BLUE}🔧 Permission Fix Options:${NC}"
-    echo ""
-    echo -e "${GREEN}1) Quick Fix (recommended)${NC} - Fix common permission issues"
-    echo -e "   ${BLUE}What it does:${NC}"
-    echo -e "   • Sets owner to your user (${USER}) and group to www-data"
-    echo -e "   • Directories: 755 (you: read/write/execute, others: read/execute)"
-    echo -e "   • Files: 644 (you: read/write, others: read only)"
-    echo -e "   • Laravel storage/cache: 775 (group writable for web server)"
-    echo -e "   ${YELLOW}Use when:${NC} File uploads fail, cache errors, general permission issues"
-    echo ""
-    echo -e "${GREEN}2) Full Reset${NC} - Complete permission reset (more thorough)"
-    echo -e "   ${BLUE}What it does:${NC}"
-    echo -e "   • Everything from Quick Fix PLUS:"
-    echo -e "   • Advanced ACL permissions (setfacl) for better web server access"
-    echo -e "   • Clears all Laravel caches (application, config, views)"
-    echo -e "   • Sets sticky bit (g+s) so new files inherit group ownership"
-    echo -e "   ${YELLOW}Use when:${NC} Quick fix didn't work, after major updates, deployment issues"
-    echo ""
-    echo -e "${GREEN}3) Laravel Specific${NC} - Fix Laravel storage/cache/database issues only"
-    echo -e "   ${BLUE}What it does:${NC}"
-    echo -e "   • Focuses ONLY on Laravel critical directories:"
-    echo -e "     - storage/framework/views (where your error occurred)"
-    echo -e "     - storage/framework/cache, storage/framework/sessions"
-    echo -e "     - storage/logs, bootstrap/cache"
-    echo -e "   • Fixes SQLite database permissions (your specific issue!)"
-    echo -e "   • Creates missing Laravel directories if needed"
-    echo -e "   • Runs database migrations"
-    echo -e "   ${YELLOW}Use when:${NC} Laravel errors like 'readonly database', view compilation fails"
-    echo ""
-    echo -e "${GREEN}4) Web Server Only${NC} - Basic web permissions"
-    echo -e "   ${BLUE}What it does:${NC}"
-    echo -e "   • Just basic web server permissions:"
-    echo -e "   • Owner: your user, Group: www-data"
-    echo -e "   • Directories: 755, Files: 644"
-    echo -e "   • Makes sure www-data group can read everything"
-    echo -e "   • NO special Laravel handling"
-    echo -e "   ${YELLOW}Use when:${NC} Non-Laravel projects, simple PHP sites, static websites"
-    echo ""
+ssl_on() { # site already loaded
+    local email=${1:-}
+    if is_local_domain "$S_DOMAIN"; then
+        task "Create local certificate for $S_DOMAIN" local_certificate || return 1
+        S_ssl=self S_cert="$SSL_DIR/$S_DOMAIN.crt" S_key="$SSL_DIR/$S_DOMAIN.key"
+    else
+        ssl_letsencrypt "$email" || return 1
+    fi
+    apply_site || return 1
+    set_app_url
+    ok "https://$S_DOMAIN is ready"
+    [ "$S_ssl" = self ] || return 0
+    if ! is_server && [ ! -f /usr/local/share/ca-certificates/site-manager-local-ca.crt ]; then
+        confirm "Trust local certificates on this computer, so browsers show no warning?" y &&
+            task "Trust the local certificate authority" trust_local_ca && hint "Restart your browser to pick it up."
+    else
+        hint "To trust it on another computer, import $SSL_DIR/ca.crt there."
+    fi
+    return 0
+}
 
-    read -p "Select option [1-4]: " fix_type
+ssl_off() {
+    local was=$S_ssl
+    S_ssl=none S_cert='' S_key=''
+    apply_site || return 1
+    set_app_url
+    case "$was" in
+        self) run rm -f "$SSL_DIR/$S_DOMAIN.crt" "$SSL_DIR/$S_DOMAIN.key" "$SSL_DIR/$S_DOMAIN.conf" ;;
+        letsencrypt) have certbot && task "Delete Let's Encrypt certificate" run certbot delete --non-interactive --cert-name "$S_DOMAIN" ;;
+    esac
+    ok "http://$S_DOMAIN now works without HTTPS"
+}
 
-    case $fix_type in
-        1|"")
-            echo -e "\n${YELLOW}Applying quick permission fix...${NC}"
-            # Basic ownership
-            sudo chown -R "$CURRENT_USER":www-data "$project_path"
+ssl_status() {
+    local name days
+    title "Certificates"
+    for name in $(list_sites); do
+        load_site "$name"
+        if [ "$S_ssl" = none ]; then printf '  %-32s %s\n' "$name" "no HTTPS"; continue; fi
+        if ! days=$(cert_days_left "$S_cert"); then
+            printf '  %-32s %s\n' "$name" "${RED}certificate missing: $S_cert${NC}"
+        elif [ "$days" -lt 0 ]; then printf '  %-32s %s\n' "$name" "${RED}$S_ssl, expired${NC}"
+        elif [ "$days" -lt 21 ]; then printf '  %-32s %s\n' "$name" "${YELLOW}$S_ssl, $days days left${NC}"
+        else printf '  %-32s %s\n' "$name" "${GREEN}$S_ssl, $days days left${NC}"; fi
+    done
+}
 
-            # Basic permissions
-            sudo find "$project_path" -type d -exec chmod 755 {} \;
-            sudo find "$project_path" -type f -exec chmod 644 {} \;
+cmd_ssl() {
+    local action=on domain="" email=""
+    case "${1:-}" in on | off | status | renew) action=$1; shift ;; esac
+    while [ $# -gt 0 ]; do
+        case "$1" in --email) email=${2:-}; shift ;; -*) die "Unknown option for ssl: $1" ;; *) domain=$1 ;; esac
+        shift
+    done
+    case "$action" in
+        status) ssl_status ;;
+        on) pick_site "$domain"; ssl_on "$email" ;;
+        off) pick_site "$domain"; ssl_off ;;
+        renew)
+            pick_site "$domain"
+            case "$S_ssl" in
+                letsencrypt) task "Renew $S_DOMAIN" run certbot renew --cert-name "$S_DOMAIN" && svc reload nginx ;;
+                self) ssl_on ;;
+                *) die "$S_DOMAIN has no certificate managed here" ;;
+            esac ;;
+    esac
+}
 
-            if [ "$is_laravel" = true ]; then
-                # Laravel specific directories
-                for dir in storage bootstrap/cache; do
-                    if [ -d "$project_path/$dir" ]; then
-                        echo "Fixing permissions for $dir..."
-                        sudo chown -R "$CURRENT_USER":www-data "$project_path/$dir"
-                        sudo find "$project_path/$dir" -type d -exec chmod 775 {} \;
-                        sudo find "$project_path/$dir" -type f -exec chmod 664 {} \;
-                        sudo chmod -R g+s "$project_path/$dir"
-                    fi
-                done
+# ---------------------------------------------------------------------------
+# commands: new, list, delete, php, permissions, deploy, worker, logs
+# ---------------------------------------------------------------------------
+set_app_url() {
+    local scheme=http
+    [ "$S_ssl" = none ] || scheme=https
+    [ "$S_type" = laravel ] && [ -f "$S_path/.env" ] || return 0
+    env_set "$S_path/.env" APP_URL "$scheme://$S_DOMAIN"
+    refresh_config_cache
+}
+refresh_config_cache() {
+    [ -f "$S_path/bootstrap/cache/config.php" ] || return 0
+    artisan config:cache >/dev/null 2>&1 || warn "Run 'php artisan config:cache' in $S_path"
+}
+php_bin() { if have "php$S_php"; then echo "php$S_php"; else echo php; fi; }
+artisan() { as_user "$S_path" "$(php_bin)" artisan "$@"; }
+composer_install() {
+    local args=(install --no-interaction --prefer-dist) bin
+    is_server && args+=(--no-dev --optimize-autoloader)
+    bin=$(command -v composer) || { [ "$DRY" = true ] && bin=composer; } || { echo "Composer is not installed"; return 1; }
+    as_user "$S_path" "$(php_bin)" "$bin" "${args[@]}"
+}
+build_assets() {
+    if [ -f "$S_path/package-lock.json" ]; then as_user "$S_path" npm ci; else as_user "$S_path" npm install; fi &&
+        as_user "$S_path" npm run build --if-present
+}
 
-                # Handle database directory if exists
-                if [ -d "$project_path/database" ]; then
-                    sudo chown -R "$CURRENT_USER":www-data "$project_path/database"
-                    sudo find "$project_path/database" -type d -exec chmod 775 {} \;
-                    sudo find "$project_path/database" -type f -exec chmod 664 {} \;
-                    sudo chmod -R g+s "$project_path/database"
-                fi
+site_database() { # create a database and put its details in .env
+    local name pass
+    name=$(echo "$S_DOMAIN" | tr -c 'A-Za-z0-9\n' '_' | cut -c1-32)
+    pass=$(random_password)
+    if [ -n "$(db_server)" ] && [ "$DRY" = false ]; then
+        db_connect || return 1
+        if [ -n "$(db_sql "SHOW DATABASES LIKE '${name//_/\\_}'")" ]; then
+            err "A database called $name already exists; leaving it alone"; return 1
+        fi
+    fi
+    db_create "$name" "$name" "$pass" || return 1
+    S_db=$name S_db_user=$name
+    if [ -f "$S_path/.env" ]; then
+        env_set "$S_path/.env" DB_CONNECTION mysql
+        env_set "$S_path/.env" DB_HOST localhost
+        env_set "$S_path/.env" DB_PORT 3306
+        env_set "$S_path/.env" DB_DATABASE "$name"
+        env_set "$S_path/.env" DB_USERNAME "$name"
+        env_set "$S_path/.env" DB_PASSWORD "$pass"
+        ok "Database $name created; details are in .env"
+    else
+        ok "Database $name created. User: $name  Password: $pass"
+    fi
+}
 
-                # Make artisan executable
-                if [ -f "$project_path/artisan" ]; then
-                    sudo chmod +x "$project_path/artisan"
-                fi
-            fi
-            ;;
+# Dependencies, .env, key, database, assets. Problems are reported, not fatal.
+prepare_app() {
+    local want_db=$1 env="$S_path/.env"
+    if [ -f "$S_path/composer.json" ] && [ ! -d "$S_path/vendor" ]; then
+        task "Install PHP dependencies" composer_install || warn "Fix this, then run: site-manager deploy $S_DOMAIN"
+    fi
+    if [ "$S_type" = laravel ] && [ ! -f "$env" ] && [ -f "$S_path/.env.example" ]; then
+        as_user "$S_path" cp .env.example .env
+        if is_server; then env_set "$env" APP_ENV production; env_set "$env" APP_DEBUG false; fi
+    fi
+    if [ "$want_db" = ask ]; then
+        want_db=no
+        if [ "$S_type" != static ] && [ -n "$(db_server)" ]; then
+            local d=n
+            case "$(env_get "$env" DB_CONNECTION)" in mysql | mariadb) d=y ;; esac
+            confirm "Create a database for this site?" "$d" && want_db=yes
+        fi
+    fi
+    [ "$want_db" = yes ] && { site_database || warn "Continuing without a new database"; }
+    if [ "$S_type" = laravel ] && [ -d "$S_path/vendor" ] && [ -f "$env" ]; then
+        [ -n "$(env_get "$env" APP_KEY)" ] || task "Generate application key" artisan key:generate --force
+        if [ "$(env_get "$env" DB_CONNECTION)" = sqlite ] && [ -z "$(env_get "$env" DB_DATABASE)" ] &&
+            [ ! -f "$S_path/database/database.sqlite" ]; then as_user "$S_path" touch database/database.sqlite; fi
+        if confirm "Run database migrations?" y; then
+            task "Run migrations" artisan migrate --force || warn "Check the DB_ settings in $env"
+        fi
+        [ -e "$S_path/public/storage" ] || task "Link public storage" artisan storage:link
+    fi
+    if [ -f "$S_path/package.json" ] && have npm; then task "Build front-end assets" build_assets || warn "Assets were not built"; fi
+    return 0
+}
 
-        2)
-            echo -e "\n${YELLOW}Applying full permission reset...${NC}"
+clone_repo() {
+    local url=$1 user home
+    user=$(owner_user); home=$(user_home "$user")
+    if [[ "$url" == git@* || "$url" == ssh://* ]] && [ "$DRY" = false ] && ! ls "$home"/.ssh/id_* >/dev/null 2>&1; then
+        as_user / mkdir -p -m 700 "$home/.ssh"
+        as_user / ssh-keygen -q -t ed25519 -N '' -f "$home/.ssh/id_ed25519" || return 1
+        say "Add this deploy key to the repository (GitHub: Settings > Deploy keys):"
+        printf '\n%s\n\n' "$(cat "$home/.ssh/id_ed25519.pub")"
+        interactive || { err "Run this again once the key is added"; return 1; }
+        ask "Press Enter when it is added" ""
+    fi
+    task "Clone $url" as_user "$S_path" git clone -- "$url" . && return 0
+    hint "For a private repository use its SSH address, such as git@github.com:you/project.git"
+    return 1
+}
 
-            # Reset ownership completely
-            sudo chown -R "$CURRENT_USER":www-data "$project_path"
+welcome_page() {
+    write_file "$1/index.html" <<'HTML'
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>It works</title>
+<style>body{font:18px/1.6 system-ui,sans-serif;max-width:32rem;margin:20vh auto;padding:0 1rem}</style>
+<h1>It works</h1>
+<p>This site is set up. Replace this page with your project.</p>
+HTML
+}
 
-            # Remove all permissions and set fresh ones
-            sudo find "$project_path" -type d -exec chmod 755 {} \;
-            sudo find "$project_path" -type f -exec chmod 644 {} \;
+cmd_new() {
+    local domain="" source="" value="" folder="" php="" want_db=ask want_ssl=ask aliases="" created=false email=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --laravel) source=laravel ;;
+            --empty) source=empty ;;
+            --git) source=git value=${2:-}; shift ;;
+            --copy) source=copy value=${2:-}; shift ;;
+            --link) source=link value=${2:-}; shift ;;
+            --folder) folder=${2:-}; shift ;;
+            --php) php=${2:-}; shift ;;
+            --alias) aliases="${aliases:+$aliases }${2:-}"; shift ;;
+            --email) email=${2:-}; shift ;;
+            --db) want_db=yes ;; --no-db) want_db=no ;;
+            --ssl) want_ssl=yes ;; --no-ssl) want_ssl=no ;;
+            -*) die "Unknown option for new: $1" ;;
+            *) domain=$1 ;;
+        esac
+        shift
+    done
+    [ "$DRY" = true ] || have nginx || die "Nginx is not installed. Run: sudo site-manager setup"
 
-            if [ "$is_laravel" = true ]; then
-                # Laravel writable directories with more aggressive settings
-                for dir in storage bootstrap/cache; do
-                    if [ -d "$project_path/$dir" ]; then
-                        echo "Full reset for $dir..."
-                        sudo chown -R "$CURRENT_USER":www-data "$project_path/$dir"
-                        sudo find "$project_path/$dir" -type d -exec chmod 775 {} \;
-                        sudo find "$project_path/$dir" -type f -exec chmod 664 {} \;
-                        sudo chmod -R g+s "$project_path/$dir"
-
-                        # Ensure www-data can write
-                        sudo setfacl -R -m u:www-data:rwx "$project_path/$dir" 2>/dev/null || true
-                        sudo setfacl -R -d -m u:www-data:rwx "$project_path/$dir" 2>/dev/null || true
-                    fi
-                done
-
-                # Database permissions
-                if [ -d "$project_path/database" ]; then
-                    sudo chown -R "$CURRENT_USER":www-data "$project_path/database"
-                    sudo find "$project_path/database" -type d -exec chmod 775 {} \;
-                    sudo find "$project_path/database" -type f -exec chmod 664 {} \;
-                    sudo chmod -R g+s "$project_path/database"
-                fi
-
-                # Make artisan executable
-                if [ -f "$project_path/artisan" ]; then
-                    sudo chmod +x "$project_path/artisan"
-                fi
-
-                # Clear Laravel caches
-                echo "Clearing Laravel caches..."
-                sudo -u "$CURRENT_USER" bash -c "cd '$project_path' && php artisan cache:clear" 2>/dev/null || true
-                sudo -u "$CURRENT_USER" bash -c "cd '$project_path' && php artisan config:clear" 2>/dev/null || true
-                sudo -u "$CURRENT_USER" bash -c "cd '$project_path' && php artisan view:clear" 2>/dev/null || true
-            fi
-            ;;
-
-        3)
-            if [ "$is_laravel" != true ]; then
-                echo -e "${RED}❌ This is not a Laravel project!${NC}"
-                return 1
-            fi
-
-            echo -e "\n${YELLOW}Applying Laravel-specific permission fix...${NC}"
-
-            # Focus only on Laravel critical directories
-            for dir in storage bootstrap/cache; do
-                if [ -d "$project_path/$dir" ]; then
-                    echo "Fixing Laravel permissions for $dir..."
-                    sudo chown -R "$CURRENT_USER":www-data "$project_path/$dir"
-
-                    # Remove and recreate with proper permissions
-                    sudo find "$project_path/$dir" -type d -exec chmod 775 {} \;
-                    sudo find "$project_path/$dir" -type f -exec chmod 664 {} \;
-
-                    # Set group sticky bit
-                    sudo chmod -R g+s "$project_path/$dir"
-
-                    # Advanced ACL if available
-                    if command -v setfacl &>/dev/null; then
-                        echo "Setting advanced ACL permissions..."
-                        sudo setfacl -R -m u:www-data:rwx "$project_path/$dir"
-                        sudo setfacl -R -d -m u:www-data:rwx "$project_path/$dir"
-                        sudo setfacl -R -m g:www-data:rwx "$project_path/$dir"
-                        sudo setfacl -R -d -m g:www-data:rwx "$project_path/$dir"
-                    fi
-                fi
-            done
-
-            # Ensure specific Laravel subdirectories exist with correct permissions
-            local laravel_dirs=(
-                "storage/app"
-                "storage/framework/cache"
-                "storage/framework/sessions"
-                "storage/framework/views"
-                "storage/logs"
-                "bootstrap/cache"
-            )
-
-            for dir in "${laravel_dirs[@]}"; do
-                if [ ! -d "$project_path/$dir" ]; then
-                    echo "Creating missing directory: $dir"
-                    sudo -u "$CURRENT_USER" mkdir -p "$project_path/$dir"
-                fi
-                sudo chown -R "$CURRENT_USER":www-data "$project_path/$dir"
-                sudo chmod -R 775 "$project_path/$dir"
-                sudo chmod -R g+s "$project_path/$dir"
-            done
-
-            # Fix SQLite database permissions (common issue)
-            echo "Checking for SQLite database files..."
-
-            # Check database directory
-            if [ -d "$project_path/database" ]; then
-                # Find .sqlite files
-                local sqlite_files=($(find "$project_path/database" -name "*.sqlite" 2>/dev/null))
-
-                if [ ${#sqlite_files[@]} -gt 0 ]; then
-                    echo "Found SQLite database files, fixing permissions..."
-                    for sqlite_file in "${sqlite_files[@]}"; do
-                        echo "Fixing permissions for: $(basename "$sqlite_file")"
-                        sudo chown "$CURRENT_USER":www-data "$sqlite_file"
-                        sudo chmod 664 "$sqlite_file"
-
-                        # Ensure the directory is writable too
-                        sudo chmod 775 "$(dirname "$sqlite_file")"
-                    done
-                fi
-
-                # Also check for common Laravel database file names
-                local common_db_files=(
-                    "$project_path/database/database.sqlite"
-                    "$project_path/storage/database.sqlite"
-                    "$project_path/database.sqlite"
-                )
-
-                for db_file in "${common_db_files[@]}"; do
-                    if [ -f "$db_file" ]; then
-                        echo "Fixing permissions for: $(basename "$db_file")"
-                        sudo chown "$CURRENT_USER":www-data "$db_file"
-                        sudo chmod 664 "$db_file"
-                        sudo chmod 775 "$(dirname "$db_file")"
-                    fi
-                done
-            fi
-
-            # Check .env file for SQLite configuration and create database if needed
-            if [ -f "$project_path/.env" ]; then
-                local db_connection=$(grep "^DB_CONNECTION=" "$project_path/.env" | cut -d'=' -f2)
-                local db_database=$(grep "^DB_DATABASE=" "$project_path/.env" | cut -d'=' -f2)
-
-                if [[ "$db_connection" == "sqlite" ]]; then
-                    echo "SQLite configuration detected in .env file"
-
-                    if [ -n "$db_database" ] && [ ! -f "$project_path/$db_database" ]; then
-                        echo "Creating missing SQLite database: $db_database"
-                        sudo -u "$CURRENT_USER" touch "$project_path/$db_database"
-                        sudo chown "$CURRENT_USER":www-data "$project_path/$db_database"
-                        sudo chmod 664 "$project_path/$db_database"
-                        sudo chmod 775 "$(dirname "$project_path/$db_database")"
-                    elif [ -n "$db_database" ] && [ -f "$project_path/$db_database" ]; then
-                        echo "Fixing permissions for .env database: $db_database"
-                        sudo chown "$CURRENT_USER":www-data "$project_path/$db_database"
-                        sudo chmod 664 "$project_path/$db_database"
-                        sudo chmod 775 "$(dirname "$project_path/$db_database")"
-                    fi
-                fi
-            fi
-
-            # Clear caches
-            echo "Clearing Laravel caches..."
-            sudo -u "$CURRENT_USER" bash -c "cd '$project_path' && php artisan cache:clear" 2>/dev/null || echo "Cache clear skipped (not available)"
-            sudo -u "$CURRENT_USER" bash -c "cd '$project_path' && php artisan config:clear" 2>/dev/null || echo "Config clear skipped (not available)"
-            sudo -u "$CURRENT_USER" bash -c "cd '$project_path' && php artisan view:clear" 2>/dev/null || echo "View clear skipped (not available)"
-
-            # Try to run migrations if SQLite database exists
-            if [ -f "$project_path/.env" ]; then
-                local db_connection=$(grep "^DB_CONNECTION=" "$project_path/.env" | cut -d'=' -f2)
-                if [[ "$db_connection" == "sqlite" ]]; then
-                    read -p "Run database migrations to ensure tables exist? [Y/n] " run_migrations
-                    if [[ ! "$run_migrations" =~ ^[Nn]$ ]]; then
-                        echo "Running Laravel migrations..."
-                        sudo -u "$CURRENT_USER" bash -c "cd '$project_path' && php artisan migrate --force" 2>/dev/null || echo "Migration skipped (not available or failed)"
-                    fi
-                fi
-            fi
-            ;;
-
-        4)
-            echo -e "\n${YELLOW}Applying basic web server permissions...${NC}"
-
-            # Basic web permissions
-            sudo chown -R "$CURRENT_USER":www-data "$project_path"
-            sudo find "$project_path" -type d -exec chmod 755 {} \;
-            sudo find "$project_path" -type f -exec chmod 644 {} \;
-
-            # Make sure www-data can read everything
-            sudo chmod -R g+r "$project_path"
-            ;;
-
-        *)
-            echo -e "${RED}❌ Invalid option selected${NC}"
-            return 1
-            ;;
+    title "New site"
+    if [ -z "$domain" ]; then
+        ask "Domain ($(is_server && echo example.com || echo myapp.test))" ""; domain=$REPLY
+    fi
+    need_domain "$domain"
+    site_exists "$domain" && die "$domain already exists. Remove it first with: site-manager delete $domain"
+    for value_alias in $aliases; do need_domain "$value_alias"; done
+    if [ -z "$source" ]; then
+        interactive || die "Say where the site comes from: --laravel, --empty, --git URL, --copy DIR or --link DIR"
+        choose "Where does the site come from?" 1 "laravel|A new Laravel project" "git|A Git repository" \
+            "copy|Copy a folder into $WEB_ROOT" "link|Use a folder where it already is" "empty|An empty site"
+        source=$REPLY
+        case "$source" in
+            git) ask "Repository URL" ""; value=$REPLY ;;
+            copy | link) ask "Full path to the folder" ""; value=$REPLY ;;
+        esac
+    fi
+    case "$source" in
+        git) [[ "$value" =~ ^(https?://|ssh://|git@)[^[:space:]]+$ ]] || die "Not a Git URL: $value" ;;
+        copy | link)
+            [ -d "$value" ] || die "Folder not found: $value"
+            value=$(cd "$value" && pwd -P) ;;
     esac
 
-    echo -e "\n${GREEN}✅ Permissions fixed successfully!${NC}"
-    echo -e "${GREEN}📁 Project: ${project_name}${NC}"
-    echo -e "${GREEN}📂 Location: ${project_path}${NC}"
-
-    if [ "$is_laravel" = true ]; then
-        echo -e "\n${BLUE}💡 Laravel Permission Tips:${NC}"
-        echo "   • If you still have issues, try: sudo chmod -R 777 storage (temporary)"
-        echo "   • For production, consider: sudo chown -R www-data:www-data storage"
-        echo "   • Check SELinux if enabled: sudo setsebool -P httpd_unified 1"
-        echo "   • Verify .env file permissions: chmod 644 .env"
+    reset_site "$domain"
+    S_aliases=$aliases
+    S_php=${php:-$(php_default)}
+    if [ "$DRY" = false ] && ! php_installed | grep -qx "$S_php"; then
+        die "PHP $S_php is not installed. Add it with: sudo site-manager php install $S_php"
     fi
-
-    echo -e "\n${YELLOW}💡 General Tips:${NC}"
-    echo "   • If problems persist, check file ownership with: ls -la"
-    echo "   • Verify nginx/apache user matches www-data group"
-    echo "   • For development, you might need: sudo usermod -aG www-data \$USER"
-}
-
-# Enhanced SSL status checking for all certificate types
-check_ssl_status() {
-    local domain=$1
-    local CURRENT_USER
-    CURRENT_USER=$(get_current_user)
-
-    echo -e "${YELLOW}SSL Status Checker${NC}"
-
-    # Get domain if not provided
-    if [ -z "$domain" ]; then
-        echo -e "\n${BLUE}Available domains:${NC}"
-
-        # Collect all domains from nginx configs
-        local count=1
-        local domains=()
-        local has_domains=false
-
-        if [ -d "/etc/nginx/sites-available" ]; then
-            for config_file in /etc/nginx/sites-available/*; do
-                if [ -f "$config_file" ] && [ "$(basename "$config_file")" != "default" ]; then
-                    local domain_name=$(basename "$config_file")
-                    domains[count]="$domain_name"
-
-                    # Check SSL status for display
-                    local ssl_status="HTTP only"
-                    local ssl_color="${YELLOW}"
-
-                    if grep -q "listen 443" "$config_file" || grep -q "ssl_certificate" "$config_file"; then
-                        ssl_status="HTTPS enabled"
-                        ssl_color="${GREEN}"
-                    fi
-
-                    echo -e "  $count) $domain_name ${ssl_color}($ssl_status)${NC}"
-                    ((count++))
-                    has_domains=true
-                fi
-            done
-        fi
-
-        if [ "$has_domains" = false ]; then
-            echo -e "${RED}❌ No domains found${NC}"
-            echo -e "${YELLOW}💡 Create a site first using: sudo site-manager${NC}"
-            return 1
-        fi
-
-        echo -e "\n${YELLOW}Select a domain:${NC}"
-        read -p "Enter domain number (1-$((count-1))): " selection
-
-        # Check if selection is a number
-        if [[ "$selection" =~ ^[0-9]+$ ]] && [ "$selection" -ge 1 ] && [ "$selection" -lt "$count" ]; then
-            domain="${domains[$selection]}"
-        else
-            echo -e "${RED}❌ Invalid selection. Please enter a number between 1 and $((count-1))${NC}"
-            return 1
-        fi
-    fi
-
-    # Validate domain
-    if [ -z "$domain" ]; then
-        echo -e "${RED}❌ Domain name is required${NC}"
-        return 1
-    fi
-
-    echo -e "\n${BLUE}🔍 SSL Status for: $domain${NC}"
-    echo "=================================================="
-
-    # Check if nginx config exists
-    local nginx_config="/etc/nginx/sites-available/$domain"
-    if [ ! -f "$nginx_config" ]; then
-        echo -e "${RED}❌ Nginx configuration not found for domain: $domain${NC}"
-        echo -e "${YELLOW}💡 The domain might not be managed by site-manager${NC}"
-        return 1
-    fi
-
-    # Check Nginx SSL configuration
-    local has_ssl_nginx=false
-    local nginx_cert_path=""
-    local nginx_key_path=""
-
-    if grep -q "listen 443" "$nginx_config" || grep -q "ssl_certificate" "$nginx_config"; then
-        has_ssl_nginx=true
-        nginx_cert_path=$(grep "ssl_certificate " "$nginx_config" | head -1 | awk '{print $2}' | tr -d ';')
-        nginx_key_path=$(grep "ssl_certificate_key" "$nginx_config" | head -1 | awk '{print $2}' | tr -d ';')
-    fi
-
-    echo -e "\n${YELLOW}📋 Nginx Configuration:${NC}"
-    if [ "$has_ssl_nginx" = true ]; then
-        echo -e "  • SSL Configuration: ${GREEN}✅ Enabled${NC}"
-        echo -e "  • Certificate Path: $nginx_cert_path"
-        echo -e "  • Private Key Path: $nginx_key_path"
-
-        # Check if certificate files actually exist
-        if [ -f "$nginx_cert_path" ]; then
-            echo -e "  • Certificate File: ${GREEN}✅ Exists${NC}"
-        else
-            echo -e "  • Certificate File: ${RED}❌ Missing${NC}"
-        fi
-
-        if [ -f "$nginx_key_path" ]; then
-            echo -e "  • Private Key File: ${GREEN}✅ Exists${NC}"
-        else
-            echo -e "  • Private Key File: ${RED}❌ Missing${NC}"
-        fi
+    if [ "$source" = link ]; then
+        S_path=$value
+        unsafe_folder "$S_path" && die "Refusing to use a system or home folder as a site: $S_path"
     else
-        echo -e "  • SSL Configuration: ${RED}❌ Not configured (HTTP only)${NC}"
-    fi
-
-    # Check Let's Encrypt certificate
-    echo -e "\n${YELLOW}🔒 Let's Encrypt Certificate:${NC}"
-    local has_letsencrypt=false
-    if [ -d "/etc/letsencrypt/live/$domain" ]; then
-        has_letsencrypt=true
-        local cert_file="/etc/letsencrypt/live/$domain/cert.pem"
-
-        if [ -f "$cert_file" ]; then
-            echo -e "  • Status: ${GREEN}✅ Found${NC}"
-
-            # Get certificate details
-            local not_after=$(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2)
-            local not_before=$(openssl x509 -in "$cert_file" -noout -startdate | cut -d= -f2)
-            local issuer=$(openssl x509 -in "$cert_file" -noout -issuer | sed 's/issuer=//')
-            local subject=$(openssl x509 -in "$cert_file" -noout -subject | sed 's/subject=//')
-            local days_left=$(( ($(date -d "$not_after" +%s) - $(date +%s)) / 86400 ))
-
-            echo -e "  • Issuer: $issuer"
-            echo -e "  • Subject: $subject"
-            echo -e "  • Valid From: $not_before"
-            echo -e "  • Valid Until: $not_after"
-
-            if [ $days_left -lt 0 ]; then
-                echo -e "  • Status: ${RED}❌ EXPIRED ($((0 - days_left)) days ago)${NC}"
-            elif [ $days_left -lt 7 ]; then
-                echo -e "  • Status: ${RED}⚠️  CRITICAL - Expires in $days_left days${NC}"
-            elif [ $days_left -lt 30 ]; then
-                echo -e "  • Status: ${YELLOW}⚠️  WARNING - Expires in $days_left days${NC}"
-            else
-                echo -e "  • Status: ${GREEN}✅ Valid for $days_left more days${NC}"
-            fi
-        else
-            echo -e "  • Status: ${YELLOW}⚠️  Directory exists but certificate missing${NC}"
+        folder=${folder:-$domain}
+        [[ "$folder" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die "Folder must be a simple name inside $WEB_ROOT: $folder"
+        S_path="$WEB_ROOT/$folder"
+        if [ -d "$S_path" ] && [ -n "$(ls -A "$S_path")" ]; then
+            die "$S_path already has files. To use them: site-manager new $domain --link $S_path"
         fi
-    else
-        echo -e "  • Status: ${RED}❌ Not found${NC}"
+        case "$S_path/" in "$value"/*) [ "$source" = copy ] && die "The source folder contains the target" ;; esac
+        created=true
+        run mkdir -p "$S_path" && run chown "$(owner_user):www-data" "$S_path" || return 1
     fi
 
-    # Check self-signed certificate
-    echo -e "\n${YELLOW}🔐 Self-Signed Certificate:${NC}"
-    local has_selfsigned=false
-    local selfsigned_cert="/etc/ssl/site-manager/$domain.crt"
-    local selfsigned_key="/etc/ssl/site-manager/$domain.key"
-
-    if [ -f "$selfsigned_cert" ]; then
-        has_selfsigned=true
-        echo -e "  • Status: ${GREEN}✅ Found${NC}"
-        echo -e "  • Certificate: $selfsigned_cert"
-        echo -e "  • Private Key: $selfsigned_key"
-
-        # Get certificate details
-        local not_after=$(openssl x509 -in "$selfsigned_cert" -noout -enddate | cut -d= -f2)
-        local not_before=$(openssl x509 -in "$selfsigned_cert" -noout -startdate | cut -d= -f2)
-        local issuer=$(openssl x509 -in "$selfsigned_cert" -noout -issuer | sed 's/issuer=//')
-        local subject=$(openssl x509 -in "$selfsigned_cert" -noout -subject | sed 's/subject=//')
-        local days_left=$(( ($(date -d "$not_after" +%s) - $(date +%s)) / 86400 ))
-
-        echo -e "  • Issuer: $issuer"
-        echo -e "  • Subject: $subject"
-        echo -e "  • Valid From: $not_before"
-        echo -e "  • Valid Until: $not_after"
-
-        if [ $days_left -lt 0 ]; then
-            echo -e "  • Status: ${RED}❌ EXPIRED ($((0 - days_left)) days ago)${NC}"
-        elif [ $days_left -lt 365 ]; then
-            echo -e "  • Status: ${YELLOW}⚠️  Expires in $days_left days${NC}"
-        else
-            echo -e "  • Status: ${GREEN}✅ Valid for $days_left more days${NC}"
-        fi
-
-        # Check if key file exists
-        if [ -f "$selfsigned_key" ]; then
-            echo -e "  • Private Key: ${GREEN}✅ Exists${NC}"
-        else
-            echo -e "  • Private Key: ${RED}❌ Missing${NC}"
-        fi
-    else
-        echo -e "  • Status: ${RED}❌ Not found${NC}"
+    case "$source" in
+        laravel) task "Create Laravel project (takes a minute)" as_user "$S_path" composer create-project --prefer-dist laravel/laravel . ;;
+        git) clone_repo "$value" ;;
+        copy) need_tool rsync && task "Copy files" run rsync -a --exclude=/node_modules --exclude=/vendor "$value/" "$S_path/" ;;
+        empty) welcome_page "$S_path" ;;
+        link) true ;;
+    esac
+    if [ $? -ne 0 ]; then
+        [ "$created" = true ] && run rm -rf "$S_path"
+        die "The site was not created"
     fi
+    detect_type "$S_path"
+    [ "$DRY" = true ] && [ "$source" = laravel ] && S_type=laravel S_public=public
+    [ "$source" = empty ] && S_type=php
+    ok "Type: $S_type, folder: $S_path"
+    [ "$source" = copy ] && hint "The original in $value is unchanged."
 
-    # Overall SSL summary
-    echo -e "\n${YELLOW}📊 SSL Summary:${NC}"
-    if [ "$has_ssl_nginx" = false ]; then
-        echo -e "  • Overall Status: ${YELLOW}HTTP Only${NC}"
-        echo -e "  • Recommendation: Set up SSL with 'sudo site-manager ssl $domain'"
-    elif [ "$has_letsencrypt" = true ] && [ "$has_ssl_nginx" = true ]; then
-        echo -e "  • Overall Status: ${GREEN}HTTPS with Let's Encrypt${NC}"
-        echo -e "  • Type: Production SSL (trusted by browsers)"
-    elif [ "$has_selfsigned" = true ] && [ "$has_ssl_nginx" = true ]; then
-        echo -e "  • Overall Status: ${GREEN}HTTPS with Self-Signed Certificate${NC}"
-        echo -e "  • Type: Development SSL (browser warnings expected)"
-    elif [ "$has_ssl_nginx" = true ]; then
-        echo -e "  • Overall Status: ${YELLOW}HTTPS Configured but Certificate Issues${NC}"
-        echo -e "  • Issue: SSL enabled in Nginx but certificate files missing/invalid"
+    task "Set permissions" fix_permissions "$S_path" || warn "Some permissions could not be set"
+    prepare_app "$want_db"
+    task "Finish permissions" fix_permissions "$S_path" || warn "Some permissions could not be set"
+    for value in $domain $aliases; do is_local_domain "$value" && hosts_add "$value"; done
+    apply_site || die "Files are in $S_path, but Nginx could not be configured"
+    check_reachable
+    set_app_url
+    ok "http://$domain is ready"
+    if [ "$want_ssl" = yes ] || { [ "$want_ssl" = ask ] && interactive && confirm "Turn on HTTPS?" y; }; then
+        ssl_on "$email" || warn "HTTPS is not on yet. Try again with: sudo site-manager ssl $domain"
     fi
-
-    # Connection test
-    echo -e "\n${YELLOW}🌐 Connection Test:${NC}"
-
-    # Test HTTP
-    if curl -s --connect-timeout 5 "http://$domain" > /dev/null 2>&1; then
-        echo -e "  • HTTP (port 80): ${GREEN}✅ Accessible${NC}"
-    else
-        echo -e "  • HTTP (port 80): ${RED}❌ Not accessible${NC}"
-    fi
-
-    # Test HTTPS if SSL is configured
-    if [ "$has_ssl_nginx" = true ]; then
-        if curl -k -s --connect-timeout 5 "https://$domain" > /dev/null 2>&1; then
-            echo -e "  • HTTPS (port 443): ${GREEN}✅ Accessible${NC}"
-
-            # Test certificate validation
-            if curl -s --connect-timeout 5 "https://$domain" > /dev/null 2>&1; then
-                echo -e "  • Certificate Validation: ${GREEN}✅ Trusted${NC}"
-            else
-                echo -e "  • Certificate Validation: ${YELLOW}⚠️  Self-signed/Untrusted${NC}"
-            fi
-        else
-            echo -e "  • HTTPS (port 443): ${RED}❌ Not accessible${NC}"
-        fi
-    else
-        echo -e "  • HTTPS (port 443): ${YELLOW}N/A (SSL not configured)${NC}"
-    fi
-
-    # Domain type detection
-    echo -e "\n${YELLOW}🔍 Domain Analysis:${NC}"
-    if [[ "$domain" =~ \.(test|local|dev)$ ]] || [[ "$domain" =~ ^localhost ]]; then
-        echo -e "  • Domain Type: ${BLUE}Local Development${NC}"
-        echo -e "  • Recommended SSL: Self-signed certificate"
-        echo -e "  • Note: Let's Encrypt cannot issue certificates for local domains"
-    else
-        echo -e "  • Domain Type: ${BLUE}Public Domain${NC}"
-        echo -e "  • Recommended SSL: Let's Encrypt certificate"
-        echo -e "  • Note: Domain must be accessible from the internet"
-    fi
-
-    # Available actions
-    echo -e "\n${YELLOW}🛠️  Available Actions:${NC}"
-
-    if [ "$has_ssl_nginx" = false ]; then
-        echo -e "  • Setup SSL: ${GREEN}sudo site-manager ssl $domain${NC}"
-    else
-        if [ "$has_letsencrypt" = true ]; then
-            echo -e "  • Update/Renew SSL: ${GREEN}sudo site-manager update-ssl${NC}"
-        fi
-        if [ "$has_selfsigned" = true ] || [ "$has_letsencrypt" = true ]; then
-            echo -e "  • Remove SSL: ${GREEN}sudo site-manager remove-ssl $domain${NC}"
-        fi
-        if [ "$has_ssl_nginx" = true ] && [ "$has_letsencrypt" = false ] && [ "$has_selfsigned" = false ]; then
-            echo -e "  • Fix SSL: ${YELLOW}Recreate missing certificates${NC}"
-        fi
-    fi
-
-    echo -e "  • Check specific domain: sudo site-manager check-ssl <domain>"
-    echo -e "  • Renew all Let's Encrypt: sudo certbot renew"
-    echo -e "  • Test renewal: sudo certbot renew --dry-run"
-}
-
-# Function to disable SSL in Nginx configuration only (keep certificates)
-disable_ssl_nginx() {
-    local domain=$1
-    local nginx_config="/etc/nginx/sites-available/$domain"
-
-    echo -e "${YELLOW}Disabling SSL in Nginx configuration for $domain...${NC}"
-
-    # Check if nginx config exists
-    if [ ! -f "$nginx_config" ]; then
-        echo -e "${RED}❌ Nginx configuration not found: $nginx_config${NC}"
-        return 1
-    fi
-
-    # Backup existing config
-    local backup_file="${nginx_config}.backup.$(date +%Y%m%d_%H%M%S)"
-    if sudo cp "$nginx_config" "$backup_file"; then
-        echo -e "${GREEN}✅ Backup created: $backup_file${NC}"
-    else
-        echo -e "${YELLOW}⚠️  Failed to create backup${NC}"
-    fi
-
-    # Get document root from existing config
-    local document_root=$(grep -m1 "root " "$nginx_config" | awk '{print $2}' | tr -d ';')
-
-    if [ -z "$document_root" ]; then
-        echo -e "${RED}❌ Could not determine document root from existing config${NC}"
-        return 1
-    fi
-
-    echo "Document root detected: $document_root"
-
-    # Create HTTP-only Nginx configuration
-    echo "Creating HTTP-only Nginx configuration..."
-    cat << EOF | sudo tee "$nginx_config" > /dev/null
-server {
-    listen 80;
-    server_name $domain;
-    root $document_root;
-
-    add_header X-Frame-Options "SAMEORIGIN";
-    add_header X-XSS-Protection "1; mode=block";
-    add_header X-Content-Type-Options "nosniff";
-
-    index index.html index.htm index.php;
-
-    charset utf-8;
-
-    location / {
-        try_files \$uri \$uri/ /index.php?\$query_string;
-    }
-
-    location = /favicon.ico { access_log off; log_not_found off; }
-    location = /robots.txt  { access_log off; log_not_found off; }
-
-    error_page 404 /index.php;
-
-    location ~ \.php$ {
-        fastcgi_pass unix:/var/run/php/php$(get_php_version)-fpm.sock;
-        fastcgi_index index.php;
-        fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
-        include fastcgi_params;
-    }
-
-    location ~ /\.(?!well-known).* {
-        deny all;
-    }
-
-    access_log /var/log/nginx/$domain-access.log;
-    error_log /var/log/nginx/$domain-error.log;
-}
-EOF
-
-    # Test nginx configuration
-    echo "Testing Nginx configuration..."
-    if sudo nginx -t; then
-        echo -e "${GREEN}✅ Nginx configuration is valid${NC}"
-
-        # Reload nginx
-        if sudo systemctl reload nginx; then
-            echo -e "${GREEN}✅ Nginx reloaded successfully${NC}"
-            echo -e "${GREEN}✅ SSL disabled in Nginx configuration${NC}"
-            echo -e "${BLUE}💡 Site is now accessible via HTTP only: http://$domain${NC}"
-        else
-            echo -e "${RED}❌ Failed to reload Nginx${NC}"
-            echo "Restoring backup configuration..."
-            sudo cp "$backup_file" "$nginx_config"
-            return 1
-        fi
-    else
-        echo -e "${RED}❌ Nginx configuration test failed${NC}"
-        echo "Restoring backup configuration..."
-        sudo cp "$backup_file" "$nginx_config"
-        return 1
-    fi
-
     return 0
 }
 
-# Function to remove Let's Encrypt certificate completely
-remove_letsencrypt_certificate() {
-    local domain=$1
-
-    echo -e "${YELLOW}Removing Let's Encrypt certificate for $domain...${NC}"
-
-    # Check if Let's Encrypt certificate exists
-    if [ ! -d "/etc/letsencrypt/live/$domain" ]; then
-        echo -e "${YELLOW}⚠️  No Let's Encrypt certificate found for $domain${NC}"
-        return 0
-    fi
-
-    echo -e "${RED}⚠️  WARNING: This will permanently delete the Let's Encrypt certificate${NC}"
-    echo -e "${YELLOW}This action cannot be undone. You'll need to recreate the certificate later.${NC}"
-    read -p "Are you sure you want to delete the certificate? [y/N] " confirm
-
-    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-        echo "Operation cancelled."
-        return 0
-    fi
-
-    # First disable SSL in Nginx if not already done
-    local nginx_config="/etc/nginx/sites-available/$domain"
-    if [ -f "$nginx_config" ] && (grep -q "listen 443" "$nginx_config" || grep -q "ssl_certificate" "$nginx_config"); then
-        echo "Disabling SSL in Nginx first..."
-        disable_ssl_nginx "$domain"
-    fi
-
-    # Delete the certificate using certbot
-    echo "Deleting Let's Encrypt certificate..."
-    if sudo certbot delete --cert-name "$domain" --non-interactive; then
-        echo -e "${GREEN}✅ Let's Encrypt certificate deleted successfully${NC}"
-    else
-        echo -e "${YELLOW}⚠️  Certbot delete failed, attempting manual removal...${NC}"
-
-        # Manual removal as fallback
-        local cert_dirs=(
-            "/etc/letsencrypt/live/$domain"
-            "/etc/letsencrypt/archive/$domain"
-            "/etc/letsencrypt/renewal/$domain.conf"
-        )
-
-        for cert_path in "${cert_dirs[@]}"; do
-            if [ -e "$cert_path" ]; then
-                echo "Removing: $cert_path"
-                sudo rm -rf "$cert_path"
-            fi
-        done
-
-        echo -e "${GREEN}✅ Let's Encrypt certificate removed manually${NC}"
-    fi
-
-    echo -e "${BLUE}💡 Certificate removal completed${NC}"
-    echo -e "${YELLOW}To recreate SSL certificate later, run: sudo site-manager ssl $domain${NC}"
-
-    return 0
+cmd_list() {
+    local name found=false
+    title "Sites"
+    for name in $(list_sites); do
+        [ "$found" = true ] || printf '  %s%-30s %-8s %-5s %-12s %s%s\n' "$BOLD" DOMAIN TYPE PHP HTTPS FOLDER "$NC"
+        found=true
+        load_site "$name"
+        printf '  %-30s %-8s %-5s %-12s %s\n' "$name" "$S_type" "$([ "$S_type" = static ] && echo - || echo "$S_php")" "$S_ssl" "$S_path"
+    done
+    [ "$found" = true ] || say "None yet. Create one with: sudo site-manager new"
 }
 
-# Function to check all SSL certificates status
-check_all_certificates() {
-    echo -e "${YELLOW}Checking All SSL Certificates${NC}"
-    echo "=================================================="
-
-    local found_certificates=false
-
-    # Check Let's Encrypt certificates
-    echo -e "\n${BLUE}🔒 Let's Encrypt Certificates:${NC}"
-    if [ -d "/etc/letsencrypt/live" ]; then
-        local letsencrypt_found=false
-        for cert_dir in /etc/letsencrypt/live/*; do
-            if [ -d "$cert_dir" ] && [ "$(basename "$cert_dir")" != "README" ]; then
-                local domain_name=$(basename "$cert_dir")
-                local cert_file="$cert_dir/cert.pem"
-
-                if [ -f "$cert_file" ]; then
-                    letsencrypt_found=true
-                    found_certificates=true
-
-                    local not_after=$(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2)
-                    local days_left=$(( ($(date -d "$not_after" +%s) - $(date +%s)) / 86400 ))
-
-                    echo -n "  • $domain_name: "
-                    if [ $days_left -lt 0 ]; then
-                        echo -e "${RED}❌ EXPIRED ($((0 - days_left)) days ago)${NC}"
-                    elif [ $days_left -lt 7 ]; then
-                        echo -e "${RED}⚠️  CRITICAL - Expires in $days_left days${NC}"
-                    elif [ $days_left -lt 30 ]; then
-                        echo -e "${YELLOW}⚠️  WARNING - Expires in $days_left days${NC}"
-                    else
-                        echo -e "${GREEN}✅ Valid for $days_left more days${NC}"
-                    fi
-                fi
-            fi
-        done
-
-        if [ "$letsencrypt_found" = false ]; then
-            echo -e "  ${YELLOW}No Let's Encrypt certificates found${NC}"
+# Folders that must never be treated as a site or deleted.
+unsafe_folder() {
+    local real home
+    real=$(cd "$1" 2>/dev/null && pwd -P) || return 0
+    case "$WEB_ROOT/" in "$real"/*) return 0 ;; esac
+    [ "$real" = "$(cd "$WEB_ROOT" 2>/dev/null && pwd -P)" ] && return 0
+    case "$real" in / | /bin* | /boot* | /dev* | /etc* | /lib* | /proc* | /root | /run* | /sbin* | /sys* | /usr | /var | /opt | /srv | /home | /mnt | /media | /tmp) return 0 ;; esac
+    while IFS=: read -r _ _ _ _ _ home _; do
+        [ -n "$home" ] && [ "$home" != / ] && [ "$real" = "${home%/}" ] && return 0
+    done < /etc/passwd
+    return 1
+}
+folder_shared() { # does another site live in, around or at this folder?
+    local me=$S_DOMAIN path=$1 name shared=1
+    for name in $(list_sites); do
+        [ "$name" = "$me" ] && continue
+        if ( load_site "$name"; case "$S_path/" in "$path"/*) exit 0 ;; esac; case "$path/" in "$S_path"/*) exit 0 ;; esac; exit 1 ) 2>/dev/null; then
+            warn "$name also uses this folder"; shared=0
         fi
-    else
-        echo -e "  ${YELLOW}Let's Encrypt directory not found${NC}"
-    fi
-
-    # Check self-signed certificates
-    echo -e "\n${BLUE}🔐 Self-Signed Certificates:${NC}"
-    if [ -d "/etc/ssl/site-manager" ]; then
-        local selfsigned_found=false
-        for cert_file in /etc/ssl/site-manager/*.crt; do
-            if [ -f "$cert_file" ]; then
-                local domain_name=$(basename "$cert_file" .crt)
-                selfsigned_found=true
-                found_certificates=true
-
-                local not_after=$(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2)
-                local days_left=$(( ($(date -d "$not_after" +%s) - $(date +%s)) / 86400 ))
-
-                echo -n "  • $domain_name: "
-                if [ $days_left -lt 0 ]; then
-                    echo -e "${RED}❌ EXPIRED ($((0 - days_left)) days ago)${NC}"
-                elif [ $days_left -lt 365 ]; then
-                    echo -e "${YELLOW}⚠️  Expires in $days_left days${NC}"
-                else
-                    echo -e "${GREEN}✅ Valid for $days_left more days${NC}"
-                fi
-            fi
-        done
-
-        if [ "$selfsigned_found" = false ]; then
-            echo -e "  ${YELLOW}No self-signed certificates found${NC}"
-        fi
-    else
-        echo -e "  ${YELLOW}Self-signed certificates directory not found${NC}"
-    fi
-
-    # Overall summary
-    echo -e "\n${YELLOW}📊 Summary:${NC}"
-    if [ "$found_certificates" = false ]; then
-        echo -e "  ${YELLOW}No SSL certificates found on this system${NC}"
-        echo -e "  ${BLUE}💡 To set up SSL for a domain: sudo site-manager ssl <domain>${NC}"
-    else
-        # Count certificates by status
-        local total_certs=0
-        local expired_certs=0
-        local expiring_soon=0
-
-        # Count Let's Encrypt certificates
-        if [ -d "/etc/letsencrypt/live" ]; then
-            for cert_dir in /etc/letsencrypt/live/*; do
-                if [ -d "$cert_dir" ] && [ "$(basename "$cert_dir")" != "README" ]; then
-                    local cert_file="$cert_dir/cert.pem"
-                    if [ -f "$cert_file" ]; then
-                        total_certs=$((total_certs + 1))
-                        local not_after=$(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2)
-                        local days_left=$(( ($(date -d "$not_after" +%s) - $(date +%s)) / 86400 ))
-
-                        if [ $days_left -lt 0 ]; then
-                            expired_certs=$((expired_certs + 1))
-                        elif [ $days_left -lt 30 ]; then
-                            expiring_soon=$((expiring_soon + 1))
-                        fi
-                    fi
-                fi
-            done
-        fi
-
-        # Count self-signed certificates
-        if [ -d "/etc/ssl/site-manager" ]; then
-            for cert_file in /etc/ssl/site-manager/*.crt; do
-                if [ -f "$cert_file" ]; then
-                    total_certs=$((total_certs + 1))
-                    local not_after=$(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2)
-                    local days_left=$(( ($(date -d "$not_after" +%s) - $(date +%s)) / 86400 ))
-
-                    if [ $days_left -lt 0 ]; then
-                        expired_certs=$((expired_certs + 1))
-                    elif [ $days_left -lt 365 ]; then
-                        expiring_soon=$((expiring_soon + 1))
-                    fi
-                fi
-            done
-        fi
-
-        echo -e "  • Total certificates: $total_certs"
-        if [ $expired_certs -gt 0 ]; then
-            echo -e "  • ${RED}Expired certificates: $expired_certs${NC}"
-        fi
-        if [ $expiring_soon -gt 0 ]; then
-            echo -e "  • ${YELLOW}Expiring soon (< 30 days): $expiring_soon${NC}"
-        fi
-
-        local healthy_certs=$((total_certs - expired_certs - expiring_soon))
-        if [ $healthy_certs -gt 0 ]; then
-            echo -e "  • ${GREEN}Healthy certificates: $healthy_certs${NC}"
-        fi
-    fi
-
-    # Action recommendations
-    echo -e "\n${YELLOW}🛠️  Recommended Actions:${NC}"
-    if [ $expired_certs -gt 0 ]; then
-        echo -e "  • ${RED}Urgent: Renew expired certificates${NC}"
-        echo -e "    sudo site-manager update-ssl"
-    fi
-    if [ $expiring_soon -gt 0 ]; then
-        echo -e "  • ${YELLOW}Soon: Renew certificates expiring within 30 days${NC}"
-        echo -e "    sudo site-manager update-ssl"
-    fi
-
-    echo -e "  • Check specific domain: sudo site-manager check-ssl <domain>"
-    echo -e "  • Renew all Let's Encrypt: sudo certbot renew"
-    echo -e "  • Test renewal: sudo certbot renew --dry-run"
+    done
+    return "$shared"
 }
 
-# Function to renew a specific certificate
-renew_certificate() {
-    local domain=$1
+cmd_delete() {
+    local domain="" files=ask drop=ask name
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --files) files=yes ;; --keep-files) files=no ;;
+            --drop-db) drop=yes ;; --keep-db) drop=no ;;
+            -*) die "Unknown option for delete: $1" ;; *) domain=$1 ;;
+        esac
+        shift
+    done
+    pick_site "$domain"
+    title "Delete $S_DOMAIN"
+    say "Folder:   $S_path"
+    [ -n "$S_db" ] && say "Database: $S_db"
+    confirm_typed "This removes the site from Nginx. Files and database are asked about separately." "$S_DOMAIN" || die "Nothing was deleted"
+    if [ "$files" = ask ]; then files=no; interactive && confirm "Also delete all files in $S_path? This cannot be undone" n && files=yes; fi
+    if [ -n "$S_db" ] && [ "$drop" = ask ]; then drop=no; interactive && confirm "Also delete database $S_db? This cannot be undone" n && drop=yes; fi
 
-    echo -e "${YELLOW}Renewing certificate for $domain...${NC}"
+    [ "$S_worker" = on ] && worker_off
+    run rm -f "$NGINX_DIR/sites-enabled/$S_DOMAIN"
+    if [ -f "$NGINX_DIR/sites-available/$S_DOMAIN" ]; then
+        run mkdir -p "$STATE_DIR/nginx-old"
+        run mv "$NGINX_DIR/sites-available/$S_DOMAIN" "$STATE_DIR/nginx-old/$S_DOMAIN.deleted"
+    fi
+    if [ "$DRY" = false ]; then nginx -t >/dev/null 2>&1 && svc reload nginx || warn "Nginx was not reloaded; check: sudo nginx -t"; fi
+    for name in $S_DOMAIN $S_aliases; do hosts_remove "$name"; done
+    case "$S_ssl" in
+        self) run rm -f "$SSL_DIR/$S_DOMAIN".{crt,key,conf} ;;
+        letsencrypt) have certbot && task "Delete certificate" run certbot delete --non-interactive --cert-name "$S_DOMAIN" ;;
+    esac
+    if [ "$files" = yes ]; then
+        if unsafe_folder "$S_path" || folder_shared "$S_path"; then warn "Not deleting $S_path: it is a protected or shared folder"
+        else run rm -rf -- "$S_path" && ok "Files deleted"; fi
+    fi
+    if [ "$drop" = yes ] && [ -n "$S_db" ] && valid_db_name "$S_db"; then
+        if [ "$DRY" = true ]; then say "+ drop database $S_db"
+        elif db_connect && db_sql "DROP DATABASE IF EXISTS \`$S_db\`; DROP USER IF EXISTS '$S_db_user'@'localhost';"; then ok "Database deleted"; fi
+    fi
+    run rm -f "$SITES_DIR/$S_DOMAIN"
+    ok "$S_DOMAIN removed"
+}
 
-    if sudo certbot renew --cert-name "$domain"; then
-        echo -e "${GREEN}✅ Certificate renewed successfully${NC}"
+cmd_php() {
+    local v
+    if [ "${1:-}" = install ]; then
+        v=${2:-}
+        [[ "$v" =~ ^[0-9]+\.[0-9]+$ ]] || die "Usage: site-manager php install 8.4"
+        task "Add PHP repository" add_php_repo
+        task "Install PHP $v" install_php "$v"; return
+    fi
+    pick_site "${1:-}"
+    [ "$S_type" = static ] && die "$S_DOMAIN is a static site"
+    v=${2:-}
+    if [ -z "$v" ]; then
+        local options=() name
+        for name in $(php_installed); do options+=("$name|PHP $name"); done
+        [ ${#options[@]} -gt 0 ] || die "No PHP version is installed"
+        interactive || die "Usage: site-manager php <domain> <version>"
+        choose "PHP version for $S_DOMAIN (now $S_php)" 1 "${options[@]}"; v=$REPLY
+    fi
+    [ "$DRY" = true ] || php_installed | grep -qx "$v" || die "PHP $v is not installed. Run: sudo site-manager php install $v"
+    S_php=$v
+    apply_site && ok "$S_DOMAIN now uses PHP $v"
+    if [ "$S_worker" = on ]; then worker_on; fi
+}
 
-        # Reload nginx
-        if sudo systemctl reload nginx; then
-            echo -e "${GREEN}✅ Nginx reloaded${NC}"
+cmd_permissions() {
+    if [ -d "${1:-}" ]; then
+        local dir
+        dir=$(cd "$1" && pwd -P)
+        unsafe_folder "$dir" && die "Refusing to change a system or home folder: $dir"
+        task "Fix permissions in $dir" fix_permissions "$dir"; return
+    fi
+    pick_site "${1:-}"
+    unsafe_folder "$S_path" && die "Refusing to change $S_path"
+    task "Fix permissions for $S_DOMAIN" fix_permissions "$S_path" && check_reachable
+}
+
+# ----- deploy ---------------------------------------------------------------
+deploy_steps() {
+    if [ -f "$S_path/composer.json" ]; then task "Install PHP dependencies" composer_install || return 1; fi
+    if [ -f "$S_path/package.json" ] && have npm; then task "Build front-end assets" build_assets || return 1; fi
+    [ "$S_type" = laravel ] || return 0
+    task "Run migrations" artisan migrate --force || return 1
+    if is_server; then task "Cache configuration" artisan optimize; else task "Clear caches" artisan optimize:clear; fi
+}
+
+cmd_deploy() {
+    local before after rc
+    pick_site "${1:-}"
+    [ -d "$S_path/.git" ] || die "$S_path is not a Git repository"
+    title "Deploy $S_DOMAIN"
+    if [ -n "$(DRY=false as_user "$S_path" git status --porcelain --untracked-files=no)" ]; then
+        die "There are uncommitted changes in $S_path. Commit or discard them first"
+    fi
+    before=$(DRY=false as_user "$S_path" git rev-parse HEAD) || return 1
+    task "Pull latest code" as_user "$S_path" git pull --ff-only || return 1
+    after=$(DRY=false as_user "$S_path" git rev-parse HEAD)
+    [ "$S_type" = laravel ] && artisan down --retry=15 >/dev/null 2>&1
+    deploy_steps; rc=$?
+    if [ "$rc" -ne 0 ] && [ "$before" != "$after" ]; then
+        warn "Deploy failed; going back to ${before:0:8}"
+        as_user "$S_path" git reset --hard "$before" >/dev/null
+        [ -f "$S_path/composer.json" ] && task "Restore PHP dependencies" composer_install
+        [ -f "$S_path/package.json" ] && have npm && task "Rebuild previous assets" build_assets
+        [ "$S_type" = laravel ] && warn "Database migrations that already ran were not undone"
+    fi
+    task "Fix permissions" fix_permissions "$S_path"
+    [ "$S_type" = static ] || svc reload "php$S_php-fpm"
+    if [ "$S_type" = laravel ]; then
+        [ "$S_worker" = on ] && artisan queue:restart >/dev/null 2>&1
+        artisan up >/dev/null 2>&1 || warn "The site is still in maintenance mode; run: php artisan up"
+    fi
+    [ "$rc" -eq 0 ] || return "$rc"
+    ok "Deployed ${after:0:8} to $S_DOMAIN"
+}
+
+# ----- Laravel queue worker and scheduler -----------------------------------
+worker_unit() { echo "site-manager-$S_DOMAIN"; }
+worker_on() {
+    local unit user php
+    unit=$(worker_unit); user=$(owner_user); php=$(command -v "$(php_bin)" || echo /usr/bin/php)
+    [ "$S_type" = laravel ] || die "Workers are for Laravel sites"
+    has_systemd || [ "$DRY" = true ] || die "Workers need systemd, which is not running here"
+    write_file "/etc/systemd/system/$unit.service" <<UNIT || return 1
+[Unit]
+Description=Queue worker for $S_DOMAIN
+After=network.target
+
+[Service]
+User=$user
+Group=www-data
+UMask=0002
+WorkingDirectory=$S_path
+ExecStart=$php artisan queue:work --sleep=3 --tries=3 --max-time=3600
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    # cron ignores files with a dot in their name
+    printf '* * * * * %s cd %s && %s artisan schedule:run >/dev/null 2>&1\n' "$user" "$S_path" "$php" |
+        write_file "/etc/cron.d/${unit//./-}" || return 1
+    run systemctl daemon-reload && run systemctl enable "$unit" && run systemctl restart "$unit" || return 1
+    S_worker=on; save_site
+    ok "Queue worker and scheduler are running for $S_DOMAIN"
+}
+worker_off() {
+    local unit
+    unit=$(worker_unit)
+    run systemctl disable --now "$unit"
+    run rm -f "/etc/systemd/system/$unit.service" "/etc/cron.d/${unit//./-}"
+    run systemctl daemon-reload
+    S_worker=off; save_site
+    ok "Queue worker and scheduler are off for $S_DOMAIN"
+}
+cmd_worker() {
+    pick_site "${1:-}"
+    case "${2:-on}" in on) worker_on ;; off) worker_off ;; *) die "Usage: site-manager worker <domain> on|off" ;; esac
+}
+
+cmd_logs() {
+    local files=() f
+    pick_site "${1:-}"
+    for f in "/var/log/nginx/$S_DOMAIN-error.log" "$S_path"/storage/logs/*.log; do [ -f "$f" ] && files+=("$f"); done
+    [ ${#files[@]} -gt 0 ] || die "No logs yet for $S_DOMAIN"
+    say "Showing logs; press Ctrl+C to stop"
+    tail -n 30 -F "${files[@]}"
+}
+
+# ---------------------------------------------------------------------------
+# backup and restore
+# Archive layout: the site folder, .site-manager/site (its record) and
+# .site-manager/database.sql (optional)
+# ---------------------------------------------------------------------------
+site_db_name() { # the recorded database, or the one named in a local .env
+    local env="$S_path/.env"
+    if [ -n "$S_db" ]; then echo "$S_db"; return; fi
+    case "$(env_get "$env" DB_CONNECTION)" in mysql | mariadb) ;; *) return ;; esac
+    case "$(env_get "$env" DB_HOST)" in "" | localhost | 127.0.0.1) env_get "$env" DB_DATABASE ;; *) warn "The database is on another server and is not in this backup" ;; esac
+}
+
+dump_database() { "$(db_tool dump)" --single-transaction --quick --routines --triggers -- "$1" > "$2"; }
+
+backup_one() {
+    local dest=$1 keep=$2 stage db file old
+    db=$(site_db_name)
+    file="$dest/${S_DOMAIN}_$(date +%Y%m%d_%H%M%S).tar.gz"
+    if [ "$DRY" = true ]; then say "+ back up $S_path${db:+ and database $db} to $file"; return; fi
+    [ -d "$S_path" ] || { err "Folder is missing: $S_path"; return 1; }
+    [ -n "$db" ] && { db_connect || return 1; }
+    mkdir -p "$dest" && stage=$(mktemp -d "$dest/.tmp.XXXXXX") || return 1
+    # shellcheck disable=SC2064
+    trap "rm -rf '$stage'" EXIT
+    mkdir "$stage/.site-manager" && save_site && cp "$SITES_DIR/$S_DOMAIN" "$stage/.site-manager/site" || return 1
+    if [ -n "$db" ]; then task "Dump database $db" dump_database "$db" "$stage/.site-manager/database.sql" || { err "No backup was made"; return 1; }; fi
+    # Only top-level vendor and node_modules: views/vendor and public/vendor are yours.
+    ( umask 077 && task "Archive $S_DOMAIN" archive_stage "$stage" "$file" ) || { rm -f "$file"; return 1; }
+    rm -rf "$stage"; trap - EXIT
+    ok "$file ($(du -h "$file" | cut -f1 | tr -d ' '))"
+    if [ "$keep" -gt 0 ]; then
+        # shellcheck disable=SC2012  # names are generated above
+        ls -1t "$dest/${S_DOMAIN}_"*.tar.gz | tail -n "+$((keep + 1))" | while IFS= read -r old; do rm -f "$old"; done
+    fi
+}
+archive_stage() {
+    local base
+    base=$(basename "$S_path")
+    tar -czf "$2" --exclude="$base/vendor" --exclude="$base/node_modules" \
+        --exclude="$base/storage/framework/cache/data/*" --exclude="$base/storage/framework/views/*" \
+        -C "$1" .site-manager -C "$(dirname "$S_path")" "$base" && gzip -t "$2"
+}
+
+cmd_backup() {
+    local domain="" all=false keep=0 dest=$BACKUP_DIR name rc=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --all) all=true ;; --keep) keep=${2:-}; shift ;; --to) dest=${2:-}; shift ;;
+            -*) die "Unknown option for backup: $1" ;; *) domain=$1 ;;
+        esac
+        shift
+    done
+    [[ "$keep" =~ ^[0-9]+$ ]] || die "--keep needs a number"
+    [ -n "$dest" ] || die "--to needs a folder"
+    if [ "$all" = true ]; then
+        for name in $(list_sites); do ( load_site "$name"; backup_one "$dest" "$keep" ) || rc=1; done
+        return "$rc"
+    fi
+    pick_site "$domain"
+    backup_one "$dest" "$keep"
+}
+
+# Works out where things are in archives from this version and version 3.
+open_backup() { # open_backup DIR -> B_files, B_sql, B_site
+    local top dir
+    B_files='' B_sql='' B_site=''
+    if [ -f "$1/.site-manager/site" ]; then
+        B_site="$1/.site-manager/site"
+        [ -f "$1/.site-manager/database.sql" ] && B_sql="$1/.site-manager/database.sql"
+        B_files="$1/$(basename "$(kv_get "$B_site" path)")"
+        [ -d "$B_files" ]; return
+    fi
+    top=$(find "$1" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+    [ -n "$top" ] || return 1
+    [ -f "$top/db_dump.sql" ] && B_sql="$top/db_dump.sql"
+    case "$top" in
+        *_temp) dir=$(find "$top" -mindepth 1 -maxdepth 1 -type d | head -n 1); B_files=$dir ;;
+        *) B_files=$top ;;
+    esac
+    [ -n "$B_files$B_sql" ]
+}
+
+restore_database() {
+    local name user pass
+    name=${S_db:-$(env_get "$S_path/.env" DB_DATABASE)}
+    if [ -z "$name" ]; then ask "Database to restore into" ""; name=$REPLY; fi
+    valid_db_name "$name" || { err "Cannot restore the database: no usable name"; return 1; }
+    db_connect || return 1
+    if [ -n "$(db_sql "SELECT 1 FROM information_schema.tables WHERE table_schema = '$name' LIMIT 1")" ]; then
+        confirm_typed "Database $name already has tables; they will be overwritten." "$name" || return 1
+    fi
+    user=$(env_get "$S_path/.env" DB_USERNAME); pass=$(env_get "$S_path/.env" DB_PASSWORD)
+    if [ -n "$user" ] && [ "$user" != root ] && [ -n "$pass" ]; then
+        db_create "$name" "$user" "$pass" || return 1
+        S_db=$name S_db_user=$user
+    else
+        db_sql "CREATE DATABASE IF NOT EXISTS \`$name\` CHARACTER SET utf8mb4;" || return 1
+    fi
+    task "Restore database $name" import_database "$name" "$B_sql"
+}
+import_database() { "$(db_tool client)" "$1" < "$2"; }
+
+cmd_restore() {
+    local file="" domain="" tmp key value old="" renamed=false
+    while [ $# -gt 0 ]; do
+        case "$1" in --as) domain=${2:-}; shift ;; -*) die "Unknown option for restore: $1" ;; *) file=$1 ;; esac
+        shift
+    done
+    if [ -z "$file" ]; then ask "Path to the backup file" ""; file=$REPLY; fi
+    [ -f "$file" ] || die "Backup not found: $file"
+    if [ "$DRY" = true ]; then say "+ restore $file"; return; fi
+    mkdir -p "$WEB_ROOT" && tmp=$(mktemp -d "$WEB_ROOT/.restore.XXXXXX") || return 1
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+    case "$file" in
+        *.tar.gz | *.tgz) task "Unpack backup" tar -xzf "$file" -C "$tmp" --no-same-owner ;;
+        *.zip) need_tool unzip && task "Unpack backup" unzip -q "$file" -d "$tmp" ;;
+        *) die "Use a .tar.gz or .zip backup" ;;
+    esac || return 1
+    open_backup "$tmp" || die "This does not look like a site backup"
+
+    if [ -z "$domain" ]; then
+        value=$(basename "$file" | sed -E 's/_[0-9]{8}_[0-9]{6}\..*$//; s/\.(tar\.gz|tgz|zip)$//')
+        ask "Domain for the restored site" "$value"; domain=$REPLY
+    fi
+    need_domain "$domain"
+    reset_site "$domain"
+    if [ -n "$B_site" ]; then
+        for key in type public php db db_user; do
+            value=$(kv_get "$B_site" "$key")
+            [ -n "$value" ] && printf -v "S_$key" '%s' "$value"
+        done
+        # A copy under another name must not take over the original's database.
+        case "$(basename "$file")" in "$domain"_*) ;; *) renamed=true S_db='' S_db_user='' ;; esac
+    fi
+    S_path="$WEB_ROOT/$domain"
+    if site_exists "$domain"; then S_path=$( load_site "$domain"; echo "$S_path" ); fi
+    php_installed | grep -qx "$S_php" || S_php=$(php_default)
+
+    if [ -n "$B_files" ]; then
+        if [ -e "$S_path" ]; then
+            if unsafe_folder "$S_path" || folder_shared "$S_path"; then die "Cannot replace $S_path"; fi
+            confirm_typed "$S_path exists and will be replaced (a copy is kept)." "$domain" || die "Nothing was restored"
+            old="$S_path.before-restore.$(date +%Y%m%d-%H%M%S)"
+            mv "$S_path" "$old" || return 1
+        fi
+        if ! mv "$B_files" "$S_path"; then [ -n "$old" ] && mv "$old" "$S_path"; return 1; fi
+        ok "Files restored to $S_path"
+        [ -n "$old" ] && hint "The previous files are in $old"
+        [ -n "$B_site" ] || detect_type "$S_path"
+    elif [ ! -d "$S_path" ]; then
+        warn "This backup only has a database"
+    fi
+    if [ -n "$B_sql" ]; then
+        if [ "$renamed" = true ]; then
+            site_database && task "Restore database $S_db" import_database "$S_db" "$B_sql"
         else
-            echo -e "${YELLOW}⚠️  Warning: Failed to reload Nginx${NC}"
+            restore_database
+        fi || warn "The database was NOT restored"
+    fi
+    if [ ! -d "$S_path" ]; then return 0; fi
+    if [ -f "$S_path/composer.json" ] && [ ! -d "$S_path/vendor" ]; then
+        chown -Rh "$(owner_user):www-data" "$S_path"
+        task "Install PHP dependencies" composer_install || warn "Run 'composer install' in $S_path"
+    fi
+    task "Set permissions" fix_permissions "$S_path"
+    if [ -f "$S_path/package.json" ] && have npm; then task "Build front-end assets" build_assets || warn "Assets were not built"; fi
+    is_local_domain "$domain" && hosts_add "$domain"
+    apply_site || return 1
+    set_app_url
+    ok "http://$domain is restored. For HTTPS run: sudo site-manager ssl $domain"
+}
+
+# ---------------------------------------------------------------------------
+# doctor: what is installed, what is broken, and how to fix it
+# ---------------------------------------------------------------------------
+PROBLEMS=0
+problem() { err "$1"; hint "Fix: $2"; PROBLEMS=$((PROBLEMS + 1)); }
+
+check_tool() { # check_tool "Name" command version-command...
+    local name=$1 cmd=$2 version
+    shift 2
+    if ! have "$cmd"; then problem "$name is not installed" "sudo site-manager setup"; return; fi
+    version=$("$@" 2>&1 | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1)
+    ok "$name ${version:-installed}"
+}
+
+cmd_doctor() {
+    local v name days code used mode
+    title "System"
+    say "$(os_release PRETTY_NAME), $(env_mode) mode, $(mem_mb) MB memory, $(swap_mb) MB swap"
+    used=$(df -P / | awk 'NR == 2 {sub("%", "", $5); print $5}')
+    if [ "${used:-0}" -ge 90 ]; then problem "Disk is $used% full" "free space in /var/log, $BACKUP_DIR or with: sudo apt-get clean"; else ok "Disk $used% full"; fi
+
+    title "Software"
+    check_tool Nginx nginx nginx -v
+    check_tool PHP php php -v
+    check_tool Composer composer env COMPOSER_ALLOW_SUPERUSER=1 composer --version --no-ansi
+    check_tool Node.js node node -v
+    check_tool npm npm npm -v
+    if name=$(db_server); then ok "Database: $("$name" --version 2>/dev/null | sed 's/.*Ver *//' | cut -d' ' -f1)"
+    else warn "No database server (fine if you use SQLite or a remote one)"; fi
+
+    title "Services"
+    svc_active nginx && ok "Nginx is running" || problem "Nginx is not running" "sudo nginx -t, then sudo systemctl start nginx"
+    for v in $(php_installed); do
+        svc_active "php$v-fpm" && ok "PHP $v is running" || problem "PHP $v is not running" "sudo systemctl start php$v-fpm"
+    done
+    if [ "$(id -u)" -eq 0 ]; then
+        if have nginx; then
+            if nginx -t >/dev/null 2>&1; then ok "Nginx configuration is valid"; else problem "Nginx configuration has an error" "run: sudo nginx -t"; fi
+        fi
+        if have ufw; then
+            case "$(ufw status 2>/dev/null)" in
+                *"Status: active"*) ok "Firewall is on" ;;
+                *) if is_server; then warn "Firewall is off; turn it on with: sudo site-manager setup --firewall"; fi ;;
+            esac
         fi
     else
-        echo -e "${RED}❌ Certificate renewal failed${NC}"
-        return 1
+        hint "Run with sudo for the full check."
     fi
-}
 
-# Function to force renew a certificate
-force_renew_certificate() {
-    local domain=$1
-
-    echo -e "${YELLOW}Force renewing certificate for $domain...${NC}"
-
-    if sudo certbot renew --cert-name "$domain" --force-renewal; then
-        echo -e "${GREEN}✅ Certificate force renewed successfully${NC}"
-
-        # Reload nginx
-        if sudo systemctl reload nginx; then
-            echo -e "${GREEN}✅ Nginx reloaded${NC}"
-        else
-            echo -e "${YELLOW}⚠️  Warning: Failed to reload Nginx${NC}"
+    for name in $(list_sites); do
+        title "$name"
+        load_site "$name"
+        if [ ! -d "$(site_root)" ]; then problem "Folder is missing: $(site_root)" "sudo site-manager restore <backup>"; continue; fi
+        if [ "$S_type" != static ] && [ ! -S "/run/php/php$S_php-fpm.sock" ]; then
+            problem "PHP $S_php is not available to this site" "sudo site-manager php $name <version>"
         fi
-    else
-        echo -e "${RED}❌ Certificate force renewal failed${NC}"
-        return 1
-    fi
-}
-
-# Function to test certificate renewal
-test_certificate_renewal() {
-    local domain=$1
-
-    echo -e "${YELLOW}Testing certificate renewal for $domain (dry run)...${NC}"
-
-    if sudo certbot renew --cert-name "$domain" --dry-run; then
-        echo -e "${GREEN}✅ Certificate renewal test passed${NC}"
-    else
-        echo -e "${RED}❌ Certificate renewal test failed${NC}"
-        return 1
-    fi
-}
-
-# Function to expand certificate with additional domains
-expand_certificate() {
-    local domain=$1
-
-    echo -e "${YELLOW}Expanding certificate for $domain...${NC}"
-    echo -e "${BLUE}Current certificate covers: $domain${NC}"
-
-    read -p "Enter additional domains (space-separated): " additional_domains
-
-    if [ -z "$additional_domains" ]; then
-        echo -e "${YELLOW}No additional domains provided${NC}"
-        return 0
-    fi
-
-    # Build domain list
-    local all_domains="$domain"
-    for add_domain in $additional_domains; do
-        all_domains="$all_domains -d $add_domain"
+        if [ "$S_type" = laravel ] && [ "$(id -u)" -eq 0 ]; then
+            runuser -u www-data -- test -w "$S_path/storage/logs" 2>/dev/null ||
+                problem "Laravel cannot write to storage" "sudo site-manager permissions $name"
+        fi
+        mode=$(stat -c %a "$S_path/.env" 2>/dev/null)
+        case "$mode" in *[4567]) problem "Any user on this machine can read .env" "sudo site-manager permissions $name" ;; esac
+        if [ "$S_ssl" != none ] && { [ -r "$S_cert" ] || [ "$(id -u)" -eq 0 ]; }; then
+            if ! days=$(cert_days_left "$S_cert"); then problem "Certificate is missing" "sudo site-manager ssl $name"
+            elif [ "$days" -lt 14 ]; then problem "Certificate has $days days left" "sudo site-manager ssl renew $name"
+            else ok "Certificate has $days days left"; fi
+        fi
+        code=$(curl -ks -o /dev/null -m 10 -w '%{http_code}' --resolve "$name:80:127.0.0.1" --resolve "$name:443:127.0.0.1" \
+            "$([ "$S_ssl" = none ] && echo http || echo https)://$name/")
+        case "$code" in
+            2* | 3* | 401 | 403 | 404) ok "Answers with HTTP $code" ;;
+            *) problem "Answers with HTTP $code" "sudo site-manager logs $name" ;;
+        esac
     done
 
-    echo -e "${YELLOW}Expanding certificate to cover: $all_domains${NC}"
-
-    if sudo certbot --nginx --expand -d $all_domains; then
-        echo -e "${GREEN}✅ Certificate expanded successfully${NC}"
-    else
-        echo -e "${RED}❌ Certificate expansion failed${NC}"
-        return 1
-    fi
+    title "Summary"
+    if [ "$PROBLEMS" -eq 0 ]; then ok "No problems found"; return 0; fi
+    say "$PROBLEMS problem(s) found"
+    return 1
 }
 
-# Function to remove SSL certificate
-remove_ssl() {
-    local domain=$1
-    local CURRENT_USER
-    CURRENT_USER=$(get_current_user)
+# ---------------------------------------------------------------------------
+# remote: run site-manager on a server over SSH, from Linux, macOS or WSL
+# ---------------------------------------------------------------------------
+cmd_remote() {
+    local opts=() host="" args="" arg tmp file rc tty=-T
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -p | -i) [ $# -ge 2 ] || die "$1 needs a value"; opts+=("$1" "$2"); shift 2 ;;
+            *) break ;;
+        esac
+    done
+    host=${1:-}
+    [[ "$host" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]] || die "Usage: site-manager remote [-p port] [-i key] user@host [command...]"
+    shift
+    have ssh || die "ssh is not installed"
+    for arg in "$@"; do args="$args $(printf '%q' "$arg")"; done
+    if [ "$DRY" = true ]; then say "+ copy this program to $host and run: site-manager$args"; return; fi
 
-    echo -e "${YELLOW}Remove SSL Certificate${NC}"
+    tmp=$(mktemp -d "/tmp/sm.XXXXXX") || return 1   # short path: sockets have a length limit
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+    # One shared connection, so a password is asked for only once.
+    opts+=(-o ControlMaster=auto -o "ControlPath=$tmp/s" -o ControlPersist=30)
+    title "$host"
+    file=$(ssh "${opts[@]}" "$host" 'umask 077; f=$(mktemp) && cat > "$f" && echo "$f"' < "$SELF") || die "Cannot connect to $host"
+    [[ "$file" =~ ^/[A-Za-z0-9/._-]+$ ]] || die "Unexpected answer from $host"
+    ok "Copied site-manager $VERSION to $host"
+    [ -t 0 ] && tty=-t
+    ssh "$tty" "${opts[@]}" "$host" "S=; [ \"\$(id -u)\" = 0 ] || S=sudo; \$S install -m 755 $file $BIN_PATH; r=\$?; rm -f $file; [ \$r = 0 ] && \$S $BIN_PATH$args"
+    rc=$?
+    ssh "${opts[@]}" -O exit "$host" 2>/dev/null
+    return "$rc"
+}
 
-    # Get domain if not provided
-    if [ -z "$domain" ]; then
-        echo -e "\n${BLUE}Available domains with SSL certificates:${NC}"
+cmd_self_update() {
+    local tmp new
+    tmp=$(mktemp) || return 1
+    # shellcheck disable=SC2064
+    trap "rm -f '$tmp'" EXIT
+    curl -fsSL -m 60 -o "$tmp" "https://github.com/$REPO/releases/latest/download/site-manager.sh" || die "Download failed"
+    new=$(sed -nE 's/^VERSION="([0-9.]+)"$/\1/p' "$tmp" | head -n 1)
+    if [ -z "$new" ] || ! bash -n "$tmp"; then die "The latest release cannot be used to update"; fi
+    if version_ge "$VERSION" "$new"; then ok "Already up to date ($VERSION)"; return 0; fi
+    confirm "Update from $VERSION to $new?" y || return 0
+    run install -m 755 "$tmp" "$BIN_PATH" && ok "Updated to $new"
+}
 
-        local count=1
-        local domains=()
-        local has_ssl_domains=false
+# ---------------------------------------------------------------------------
+# main: help, menu, command dispatch
+# ---------------------------------------------------------------------------
+usage() {
+    cat <<HELP
+site-manager $VERSION - set up a web server and run PHP and Laravel sites on it
 
-        # Check Let's Encrypt certificates
-        if [ -d "/etc/letsencrypt/live" ]; then
-            for cert_dir in /etc/letsencrypt/live/*; do
-                if [ -d "$cert_dir" ] && [ "$(basename "$cert_dir")" != "README" ]; then
-                    local domain_name=$(basename "$cert_dir")
-                    domains[count]="$domain_name"
-                    echo "  $count) $domain_name (Let's Encrypt)"
-                    ((count++))
-                    has_ssl_domains=true
-                fi
-            done
-        fi
+Usage: site-manager [command] [options]      (no command opens the menu)
 
-        # Check self-signed certificates
-        if [ -d "/etc/ssl/site-manager" ]; then
-            for cert_file in /etc/ssl/site-manager/*.crt; do
-                if [ -f "$cert_file" ]; then
-                    local domain_name=$(basename "$cert_file" .crt)
+Server
+  setup                     Install Nginx, PHP, a database, Node.js and Composer
+      --env server|local  --php 8.4  --db mariadb|mysql|none  --node 24|none
+      --user NAME  --firewall | --no-firewall
+  doctor                    Check the server and every site, with fixes
+  remote user@host CMD      Run any command on another server over SSH
+  self-update               Update site-manager
 
-                    # Check if this domain is already listed (Let's Encrypt takes precedence)
-                    local already_listed=false
-                    for i in "${!domains[@]}"; do
-                        if [ "${domains[$i]}" = "$domain_name" ]; then
-                            already_listed=true
-                            break
-                        fi
-                    done
+Sites
+  new [domain]              Add a site, from one of:
+      --laravel | --git URL | --copy DIR | --link DIR | --empty
+      --php 8.4  --alias www.example.com  --folder NAME
+      --db | --no-db  --ssl | --no-ssl  --email you@example.com
+  list                      Show all sites
+  deploy <domain>           Pull, build and migrate; goes back if it fails
+  php <domain> [version]    Change a site's PHP version (php install 8.3 adds one)
+  ssl <domain>              Turn on HTTPS (also: ssl off | renew | status)
+  worker <domain> on|off    Laravel queue worker and scheduler
+  permissions <domain>      Repair file permissions
+  logs <domain>             Follow a site's logs
+  delete <domain>           Remove a site (--files, --drop-db to remove those too)
 
-                    if [ "$already_listed" = false ]; then
-                        domains[count]="$domain_name"
-                        echo "  $count) $domain_name (Self-signed)"
-                        ((count++))
-                        has_ssl_domains=true
-                    fi
-                fi
-            done
-        fi
+Backups
+  backup <domain> | --all   Save files and database (--keep 7, --to DIR)
+  restore <file>            Restore a backup (--as other-domain)
 
-        if [ "$has_ssl_domains" = false ]; then
-            echo -e "${RED}❌ No SSL certificates found${NC}"
-            return 1
-        fi
+Everywhere: --yes accepts defaults without asking; --dry-run only shows changes
+HELP
+}
 
-        echo -e "\n${YELLOW}Select a domain to remove SSL certificate:${NC}"
-        read -p "Enter domain number (1-$((count-1))): " selection
+menu_do() { # each action runs in a subshell, so an error returns to the menu
+    ( "$@" )
+    printf '\n  %sPress Enter to continue%s ' "$DIM" "$NC"
+    read -r _ || exit 0
+}
+site_menu() {
+    local name
+    name=$( pick_site >&2; echo "$S_DOMAIN" ) || return
+    [ -n "$name" ] || return
+    while site_exists "$name"; do
+        choose "$name" 1 "deploy|Deploy latest code" "ssl|Turn HTTPS on" "ssl off|Turn HTTPS off" "php|Change PHP version" \
+            "permissions|Repair permissions" "backup|Back up" "worker on|Start queue worker and scheduler" \
+            "worker off|Stop queue worker and scheduler" "logs|Follow logs" "delete|Delete" "back|Back"
+        case "$REPLY" in
+            back) return ;;
+            "ssl off") menu_do cmd_ssl off "$name" ;;
+            "worker on") menu_do cmd_worker "$name" on ;;
+            "worker off") menu_do cmd_worker "$name" off ;;
+            *) menu_do "cmd_$REPLY" "$name" ;;
+        esac
+    done
+}
+menu() {
+    interactive || { usage; return; }
+    while true; do
+        title "site-manager $VERSION - $(hostname) ($(env_mode))"
+        choose "What would you like to do?" 1 "new|Add a site" "site|Manage a site" "list|List sites" \
+            "doctor|Check everything" "backup|Back up all sites" "restore|Restore a backup" \
+            "setup|Set up or repair this server" "quit|Quit"
+        case "$REPLY" in
+            quit) return 0 ;;
+            site) site_menu ;;
+            backup) menu_do cmd_backup --all ;;
+            *) menu_do "cmd_$REPLY" ;;
+        esac
+    done
+}
 
-        if [[ "$selection" =~ ^[0-9]+$ ]] && [ "$selection" -ge 1 ] && [ "$selection" -lt "$count" ]; then
-            domain="${domains[$selection]}"
-        else
-            echo -e "${RED}❌ Invalid selection${NC}"
-            return 1
-        fi
-    fi
+need_root() {
+    [ "$(id -u)" -eq 0 ] || [ "$DRY" = true ] && return 0
+    have sudo || die "Run this as root"
+    exec sudo bash "$SELF" "$@"
+}
 
-    echo -e "\n${YELLOW}SSL Certificate Removal for: $domain${NC}"
-
-    # Check what type of certificate exists
-    local has_letsencrypt=false
-    local has_selfsigned=false
-
-    if [ -d "/etc/letsencrypt/live/$domain" ]; then
-        has_letsencrypt=true
-    fi
-
-    if [ -f "/etc/ssl/site-manager/$domain.crt" ]; then
-        has_selfsigned=true
-    fi
-
-    if [ "$has_letsencrypt" = false ] && [ "$has_selfsigned" = false ]; then
-        echo -e "${RED}❌ No SSL certificate found for $domain${NC}"
-        return 1
-    fi
-
-    # Show removal options
-    echo -e "\n${YELLOW}What would you like to remove?${NC}"
-    echo "1) Remove SSL from Nginx only (keep certificates)"
-    echo "2) Remove SSL and delete certificates completely"
-    echo "3) Cancel"
-
-    read -p "Select option [1-3]: " remove_choice
-
-    case $remove_choice in
-        1)
-            echo -e "\n${YELLOW}Removing SSL from Nginx configuration only...${NC}"
-            disable_ssl_nginx "$domain"
-            ;;
-        2)
-            echo -e "\n${YELLOW}Removing SSL and deleting certificates...${NC}"
-
-            # First disable SSL in Nginx
-            disable_ssl_nginx "$domain"
-
-            # Remove Let's Encrypt certificate if exists
-            if [ "$has_letsencrypt" = true ]; then
-                remove_letsencrypt_certificate "$domain"
-            fi
-
-            # Remove self-signed certificate if exists
-            if [ "$has_selfsigned" = true ]; then
-                echo -e "${YELLOW}Removing self-signed certificate...${NC}"
-                sudo rm -f "/etc/ssl/site-manager/$domain.crt"
-                sudo rm -f "/etc/ssl/site-manager/$domain.key"
-                sudo rm -f "/etc/ssl/site-manager/$domain.conf"
-                echo -e "${GREEN}✅ Self-signed certificate removed${NC}"
-            fi
-            ;;
-        3)
-            echo "Operation cancelled."
-            return 0
-            ;;
-        *)
-            echo -e "${RED}❌ Invalid option${NC}"
-            return 1
-            ;;
+main() {
+    local args=() arg cmd original=("$@")
+    SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+    # Options after `remote` belong to the other server.
+    if [ "${1:-}" = remote ]; then shift; cmd_remote "$@"; return; fi
+    for arg in "$@"; do
+        case "$arg" in
+            -y | --yes) YES=true ;;
+            --dry-run) DRY=true ;;
+            -h | --help) usage; return 0 ;;
+            *) args+=("$arg") ;;
+        esac
+    done
+    set -- ${args[@]+"${args[@]}"}
+    cmd=${1:-menu}
+    [ $# -gt 0 ] && shift
+    case "$cmd" in   # names used by version 3
+        check) cmd=doctor ;;
+        fix-permissions) cmd=permissions ;;
+        remove-ssl) cmd=ssl; set -- off "$@" ;;
+        update-ssl) cmd=ssl; set -- renew "$@" ;;
+        check-ssl) cmd=ssl; set -- status ;;
+        configure) die "Now part of 'new': site-manager new <domain> --link /path/to/folder" ;;
     esac
-
-    echo -e "\n${GREEN}✅ SSL removal completed for $domain${NC}"
-    echo -e "${BLUE}💡 Your site is now accessible via HTTP only: http://$domain${NC}"
+    case "$cmd" in
+        help) usage; return 0 ;;
+        version | --version | -v) echo "site-manager $VERSION"; return 0 ;;
+        doctor) cmd_doctor; return ;;
+        menu | setup | new | list | delete | php | ssl | permissions | deploy | worker | logs | backup | restore | self-update) ;;
+        *) err "Unknown command: $cmd"; hint "See: site-manager help" >&2; return 2 ;;
+    esac
+    need_root ${original[@]+"${original[@]}"}
+    if [ "$cmd" = menu ]; then start_log menu; menu; return; fi
+    start_log "$cmd"
+    "cmd_${cmd//-/_}" "$@"
 }
 
-# ---------- Main Program ----------
-case "$1" in
-    check)
-        check_dependencies
-        ;;
-    setup)
-        setup_server
-        ;;
-    backup)
-        backup_site "$2"
-        ;;
-    restore)
-        restore_site "$2"
-        ;;
-    ssl)
-        setup_ssl "$2"
-        ;;
-    update-ssl)
-        update_ssl "$2"
-        ;;
-    configure)
-        configure_existing_project
-        ;;
-    fix-permissions)
-        fix_permissions
-        ;;
-    remove-ssl)
-        remove_ssl "$2"
-        ;;
-    check-ssl)
-        check_ssl_status "$2"
-        ;;
-    *)
-        while true; do
-            show_header
-            echo "Main Operations:"
-            echo "1) Create New Project"
-            echo "2) Delete Existing Project"
-            echo "3) Move Project"
-            echo "4) Clone from GitHub"
-            echo "5) Backup Project"
-            echo "6) Restore Project"
-            echo "7) Setup SSL"
-            echo "8) Configure Existing Project"
-            echo "9) Fix Project Permissions"
-            echo "10) Update/Renew SSL Certificate"
-            echo "11) Remove SSL Certificate"
-            echo "12) Check SSL Status"
-            echo "13) Exit"
-            read -p "Select operation [1-13]: " choice
-            case $choice in
-                1) create_site ;;
-                2) delete_site ;;
-                3) move_project ;;
-                4) clone_project ;;
-                5) read -p "Enter domain to backup: " d; backup_site "$d" ;;
-                6) read -p "Enter backup path: " p; restore_site "$p" ;;
-                7) read -p "Enter domain for SSL: " d; setup_ssl "$d" ;;
-                8) configure_existing_project ;;
-                9) fix_permissions ;;
-                10) update_ssl ;;
-                11) read -p "Enter domain to remove SSL: " d; remove_ssl "$d" ;;
-                12) read -p "Enter domain to check SSL status: " d; check_ssl_status "$d" ;;
-                13) exit 0 ;;
-                *) echo "Invalid option!" ;;
-            esac
-            read -p "Press Enter to continue..."
-        done
-        ;;
-esac
+# Tests source this file without running it.
+if [ "${SM_LIB:-}" != 1 ]; then main "$@"; exit $?; fi

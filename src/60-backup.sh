@@ -1,0 +1,172 @@
+# ---------------------------------------------------------------------------
+# backup and restore
+# Archive layout: the site folder, .site-manager/site (its record) and
+# .site-manager/database.sql (optional)
+# ---------------------------------------------------------------------------
+site_db_name() { # the recorded database, or the one named in a local .env
+    local env="$S_path/.env"
+    if [ -n "$S_db" ]; then echo "$S_db"; return; fi
+    case "$(env_get "$env" DB_CONNECTION)" in mysql | mariadb) ;; *) return ;; esac
+    case "$(env_get "$env" DB_HOST)" in "" | localhost | 127.0.0.1) env_get "$env" DB_DATABASE ;; *) warn "The database is on another server and is not in this backup" ;; esac
+}
+
+dump_database() { "$(db_tool dump)" --single-transaction --quick --routines --triggers -- "$1" > "$2"; }
+
+backup_one() {
+    local dest=$1 keep=$2 stage db file old
+    db=$(site_db_name)
+    file="$dest/${S_DOMAIN}_$(date +%Y%m%d_%H%M%S).tar.gz"
+    if [ "$DRY" = true ]; then say "+ back up $S_path${db:+ and database $db} to $file"; return; fi
+    [ -d "$S_path" ] || { err "Folder is missing: $S_path"; return 1; }
+    [ -n "$db" ] && { db_connect || return 1; }
+    mkdir -p "$dest" && stage=$(mktemp -d "$dest/.tmp.XXXXXX") || return 1
+    # shellcheck disable=SC2064
+    trap "rm -rf '$stage'" EXIT
+    mkdir "$stage/.site-manager" && save_site && cp "$SITES_DIR/$S_DOMAIN" "$stage/.site-manager/site" || return 1
+    if [ -n "$db" ]; then task "Dump database $db" dump_database "$db" "$stage/.site-manager/database.sql" || { err "No backup was made"; return 1; }; fi
+    # Only top-level vendor and node_modules: views/vendor and public/vendor are yours.
+    ( umask 077 && task "Archive $S_DOMAIN" archive_stage "$stage" "$file" ) || { rm -f "$file"; return 1; }
+    rm -rf "$stage"; trap - EXIT
+    ok "$file ($(du -h "$file" | cut -f1 | tr -d ' '))"
+    if [ "$keep" -gt 0 ]; then
+        # shellcheck disable=SC2012  # names are generated above
+        ls -1t "$dest/${S_DOMAIN}_"*.tar.gz | tail -n "+$((keep + 1))" | while IFS= read -r old; do rm -f "$old"; done
+    fi
+}
+archive_stage() {
+    local base
+    base=$(basename "$S_path")
+    tar -czf "$2" --exclude="$base/vendor" --exclude="$base/node_modules" \
+        --exclude="$base/storage/framework/cache/data/*" --exclude="$base/storage/framework/views/*" \
+        -C "$1" .site-manager -C "$(dirname "$S_path")" "$base" && gzip -t "$2"
+}
+
+cmd_backup() {
+    local domain="" all=false keep=0 dest=$BACKUP_DIR name rc=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --all) all=true ;; --keep) keep=${2:-}; shift ;; --to) dest=${2:-}; shift ;;
+            -*) die "Unknown option for backup: $1" ;; *) domain=$1 ;;
+        esac
+        shift
+    done
+    [[ "$keep" =~ ^[0-9]+$ ]] || die "--keep needs a number"
+    [ -n "$dest" ] || die "--to needs a folder"
+    if [ "$all" = true ]; then
+        for name in $(list_sites); do ( load_site "$name"; backup_one "$dest" "$keep" ) || rc=1; done
+        return "$rc"
+    fi
+    pick_site "$domain"
+    backup_one "$dest" "$keep"
+}
+
+# Works out where things are in archives from this version and version 3.
+open_backup() { # open_backup DIR -> B_files, B_sql, B_site
+    local top dir
+    B_files='' B_sql='' B_site=''
+    if [ -f "$1/.site-manager/site" ]; then
+        B_site="$1/.site-manager/site"
+        [ -f "$1/.site-manager/database.sql" ] && B_sql="$1/.site-manager/database.sql"
+        B_files="$1/$(basename "$(kv_get "$B_site" path)")"
+        [ -d "$B_files" ]; return
+    fi
+    top=$(find "$1" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+    [ -n "$top" ] || return 1
+    [ -f "$top/db_dump.sql" ] && B_sql="$top/db_dump.sql"
+    case "$top" in
+        *_temp) dir=$(find "$top" -mindepth 1 -maxdepth 1 -type d | head -n 1); B_files=$dir ;;
+        *) B_files=$top ;;
+    esac
+    [ -n "$B_files$B_sql" ]
+}
+
+restore_database() {
+    local name user pass
+    name=${S_db:-$(env_get "$S_path/.env" DB_DATABASE)}
+    if [ -z "$name" ]; then ask "Database to restore into" ""; name=$REPLY; fi
+    valid_db_name "$name" || { err "Cannot restore the database: no usable name"; return 1; }
+    db_connect || return 1
+    if [ -n "$(db_sql "SELECT 1 FROM information_schema.tables WHERE table_schema = '$name' LIMIT 1")" ]; then
+        confirm_typed "Database $name already has tables; they will be overwritten." "$name" || return 1
+    fi
+    user=$(env_get "$S_path/.env" DB_USERNAME); pass=$(env_get "$S_path/.env" DB_PASSWORD)
+    if [ -n "$user" ] && [ "$user" != root ] && [ -n "$pass" ]; then
+        db_create "$name" "$user" "$pass" || return 1
+        S_db=$name S_db_user=$user
+    else
+        db_sql "CREATE DATABASE IF NOT EXISTS \`$name\` CHARACTER SET utf8mb4;" || return 1
+    fi
+    task "Restore database $name" import_database "$name" "$B_sql"
+}
+import_database() { "$(db_tool client)" "$1" < "$2"; }
+
+cmd_restore() {
+    local file="" domain="" tmp key value old="" renamed=false
+    while [ $# -gt 0 ]; do
+        case "$1" in --as) domain=${2:-}; shift ;; -*) die "Unknown option for restore: $1" ;; *) file=$1 ;; esac
+        shift
+    done
+    if [ -z "$file" ]; then ask "Path to the backup file" ""; file=$REPLY; fi
+    [ -f "$file" ] || die "Backup not found: $file"
+    if [ "$DRY" = true ]; then say "+ restore $file"; return; fi
+    mkdir -p "$WEB_ROOT" && tmp=$(mktemp -d "$WEB_ROOT/.restore.XXXXXX") || return 1
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+    case "$file" in
+        *.tar.gz | *.tgz) task "Unpack backup" tar -xzf "$file" -C "$tmp" --no-same-owner ;;
+        *.zip) need_tool unzip && task "Unpack backup" unzip -q "$file" -d "$tmp" ;;
+        *) die "Use a .tar.gz or .zip backup" ;;
+    esac || return 1
+    open_backup "$tmp" || die "This does not look like a site backup"
+
+    if [ -z "$domain" ]; then
+        value=$(basename "$file" | sed -E 's/_[0-9]{8}_[0-9]{6}\..*$//; s/\.(tar\.gz|tgz|zip)$//')
+        ask "Domain for the restored site" "$value"; domain=$REPLY
+    fi
+    need_domain "$domain"
+    reset_site "$domain"
+    if [ -n "$B_site" ]; then
+        for key in type public php db db_user; do
+            value=$(kv_get "$B_site" "$key")
+            [ -n "$value" ] && printf -v "S_$key" '%s' "$value"
+        done
+        # A copy under another name must not take over the original's database.
+        case "$(basename "$file")" in "$domain"_*) ;; *) renamed=true S_db='' S_db_user='' ;; esac
+    fi
+    S_path="$WEB_ROOT/$domain"
+    if site_exists "$domain"; then S_path=$( load_site "$domain"; echo "$S_path" ); fi
+    php_installed | grep -qx "$S_php" || S_php=$(php_default)
+
+    if [ -n "$B_files" ]; then
+        if [ -e "$S_path" ]; then
+            if unsafe_folder "$S_path" || folder_shared "$S_path"; then die "Cannot replace $S_path"; fi
+            confirm_typed "$S_path exists and will be replaced (a copy is kept)." "$domain" || die "Nothing was restored"
+            old="$S_path.before-restore.$(date +%Y%m%d-%H%M%S)"
+            mv "$S_path" "$old" || return 1
+        fi
+        if ! mv "$B_files" "$S_path"; then [ -n "$old" ] && mv "$old" "$S_path"; return 1; fi
+        ok "Files restored to $S_path"
+        [ -n "$old" ] && hint "The previous files are in $old"
+        [ -n "$B_site" ] || detect_type "$S_path"
+    elif [ ! -d "$S_path" ]; then
+        warn "This backup only has a database"
+    fi
+    if [ -n "$B_sql" ]; then
+        if [ "$renamed" = true ]; then
+            site_database && task "Restore database $S_db" import_database "$S_db" "$B_sql"
+        else
+            restore_database
+        fi || warn "The database was NOT restored"
+    fi
+    if [ ! -d "$S_path" ]; then return 0; fi
+    if [ -f "$S_path/composer.json" ] && [ ! -d "$S_path/vendor" ]; then
+        chown -Rh "$(owner_user):www-data" "$S_path"
+        task "Install PHP dependencies" composer_install || warn "Run 'composer install' in $S_path"
+    fi
+    task "Set permissions" fix_permissions "$S_path"
+    if [ -f "$S_path/package.json" ] && have npm; then task "Build front-end assets" build_assets || warn "Assets were not built"; fi
+    is_local_domain "$domain" && hosts_add "$domain"
+    apply_site || return 1
+    set_app_url
+    ok "http://$domain is restored. For HTTPS run: sudo site-manager ssl $domain"
+}
