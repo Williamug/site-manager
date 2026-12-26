@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `doctor` asks for Node.js only when a site needs it
 
 ### Fixed
+- After a slow Nginx reload, the old settings could be mistaken for the new ones
 - A name already used by another site was accepted, so one of the two sites did not open
 - `--dry-run remote` was refused, and `remote ... --dry-run` installed the program on the server
 ## [4.0.1] - 2026-12-27

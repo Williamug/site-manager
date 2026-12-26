@@ -81,7 +81,7 @@ sm restore "$(ls /var/backups/sites/app.test_*.tar.gz)" --as app.test
 page http://app.test "Laravel"
 
 # ----- PHP versions
-code() { curl -sk -o /dev/null -w '%{http_code}' "$1"; }
+code() { curl -sk -o /dev/null -w '%{http_code}' "$@"; }
 sm php install 8.3
 if sm php app.test 8.3; then echo "Laravel was put on a PHP version its packages do not support"; exit 1; fi
 page http://app.test "Laravel"
@@ -91,8 +91,17 @@ sm php plain.test 8.3
 page http://plain.test "8.3."
 sm php plain.test 8.4
 echo '<?php if (PHP_VERSION_ID < 80400) { http_response_code(500); } echo PHP_VERSION;' > /var/www/plain.test/index.php
+sleep 3   # PHP 8.3 ran the previous page a moment ago, and looks for changes every 2 seconds
 if sm php plain.test 8.3; then echo "A PHP version that breaks the site was kept"; exit 1; fi
 page http://plain.test "8.4."
+# The same when nginx is slow to reload, and the old settings still answer.
+nginx=$(cat /run/nginx.pid)
+kill -STOP "$nginx"
+( sleep 4; kill -CONT "$nginx" ) &
+if sm php plain.test 8.3; then echo "The old nginx was asked whether PHP 8.3 works"; exit 1; fi
+page http://plain.test "8.4."
+# Only this machine can see which settings are live.
+[ "$(code "http://$(hostname -I | cut -d' ' -f1)/.well-known/site-manager" -H 'Host: plain.test')" = 404 ]
 
 # ----- deploy, from a repository on this machine
 owner=$(stat -c %U /var/www)

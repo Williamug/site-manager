@@ -237,7 +237,9 @@ ssl_removed() { ssl_local && cmd_ssl off a.test && no grep -q 443 "$T/nginx/site
 t "HTTPS can be turned off" ssl_removed
 live() {
     fresh; reset_site a.test; S_ssl=self S_cert="$T/ssl/a.test.crt"
-    acme_reachable() { return 0; }   # the old nginx already answers on port 80
+    CONFIG_ID=new; curl() { cat "$T/id"; }
+    echo old > "$T/id"; if S_ssl=none site_is_live; then echo "live with the old settings"; return 1; fi
+    echo new > "$T/id"
     timeout() { shift; "$@"; }
     openssl() { if [ "$1" = s_client ]; then cat "$T/served" 2>/dev/null; else command openssl "$@"; fi; }
     local_certificate || return 1
@@ -246,7 +248,12 @@ live() {
     local_certificate; if site_is_live; then echo "live with the old certificate"; return 1; fi
     S_ssl=none; site_is_live
 }
-t "HTTPS is ready only when nginx serves the new certificate" live
+t "a site is ready only when nginx uses its new settings and certificate" live
+config_id() {
+    local first; fresh; empty_site a.test; first=$CONFIG_ID; vhost a.test | grep -qF "return 200 \"$first\";" || return 1
+    load_site a.test; apply_site; [ "$CONFIG_ID" != "$first" ] && vhost a.test | grep -qF "return 200 \"$CONFIG_ID\";"
+}
+t "every nginx configuration has its own id" config_id
 dev_names() { no is_local_domain x.dev && MODE=local && is_local_domain x.dev; }
 t ".dev is public on a server, local on a computer" dev_names
 unreachable() { fresh; certbot() { return 1; }; cmd_new shop.com --empty --no-db --ssl; vhost shop.com | grep -q 'listen 80' && no grep -q 443 "$T/nginx/sites-available/shop.com"; }
