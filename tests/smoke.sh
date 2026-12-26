@@ -39,6 +39,8 @@ kill "$writer"
 grep -q "changed during the backup" /tmp/busy.txt
 rm /var/www/plain.test/busy.log /var/backups/sites/plain.test_*.tar.gz
 
+worker=site-manager-app.test
+if [ -d /run/systemd/system ]; then sm worker app.test on; fi
 sm backup app.test
 
 # A copy uses its own database, and none of the original's.
@@ -57,9 +59,22 @@ tar -czf "$old/app_1.tar.gz" -C "$old" app_1_temp
 if sm restore "$old/app_1.tar.gz" --as old.test < /dev/null; then echo "The version 3 backup was restored without asking"; exit 1; fi
 [ -n "$(echo "SHOW TABLES LIKE 'users'" | mysql -N app_test)" ]
 sm delete old.test --files
+[ ! -e /etc/systemd/system/site-manager-copy.test.service ]
 sm delete copy.test --files --drop-db
 
+# Restoring over a site moves its worker to the new folder; delete removes it.
+if [ -d /run/systemd/system ]; then
+    sm restore "$(ls /var/backups/sites/app.test_*.tar.gz)" --as app.test
+    sleep 3
+    systemctl is-active "$worker"
+    [ "$(readlink "/proc/$(systemctl show -p MainPID --value "$worker")/cwd")" = /var/www/app.test ]
+fi
+
 sm delete app.test --files --drop-db
+if [ -d /run/systemd/system ]; then
+    if systemctl is-active "$worker"; then echo "The worker still runs after delete"; exit 1; fi
+    [ ! -e "/etc/systemd/system/$worker.service" ]
+fi
 [ ! -e /var/www/app.test ]
 sm restore "$(ls /var/backups/sites/app.test_*.tar.gz)" --as app.test
 page http://app.test "Laravel"

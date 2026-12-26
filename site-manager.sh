@@ -1737,7 +1737,10 @@ cmd_restore() {
         done
     fi
     S_path="$WEB_ROOT/$domain"
-    if site_exists "$domain"; then S_path=$( load_site "$domain"; echo "$S_path" ); fi
+    if site_exists "$domain"; then
+        S_path=$( load_site "$domain"; echo "$S_path" )
+        S_worker=$( load_site "$domain"; echo "$S_worker" )
+    fi
     # A copy under another name must not take over the original's database.
     # Going back to the same folder is no copy, whatever the file is called.
     if [ -n "$B_site" ] && [ "$(kv_get "$B_site" path)" != "$S_path" ]; then
@@ -1782,6 +1785,12 @@ cmd_restore() {
     is_local_domain "$domain" && hosts_add "$domain"
     apply_site || return 1
     set_app_url
+    # A running worker still uses the replaced folder. A copy must not have one:
+    # it would run the original's jobs a second time.
+    if [ "$S_worker" = on ]; then
+        if [ "$renamed" = false ] && [ "$S_type" = laravel ]; then worker_on || warn "Start the worker with: sudo site-manager worker $domain on"
+        else worker_off; fi
+    fi
     if [ "$failed" = true ]; then err "http://$domain has its files back, but not its database"; return 1; fi
     ok "http://$domain is restored. For HTTPS run: sudo site-manager ssl $domain"
 }

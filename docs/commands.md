@@ -116,6 +116,7 @@ Files that change during the backup, such as logs, give a warning. If a SQLite d
 Restores files and database. An existing site folder is kept beside the restored one.
 Under a different domain, the copy gets its own database. The original's database settings are switched off in the
 copy's `.env`, so if the backup has no database, such as one on another server, fill in new ones.
+A running queue worker is kept when you restore over the same site; a copy never gets one.
 Turn on HTTPS again afterwards with `ssl`. If the database cannot be restored, the command ends with an error.
 
 ## Files

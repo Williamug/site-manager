@@ -16,6 +16,7 @@ Safety fixes. After updating, run `sudo site-manager doctor`: it names the sites
 - A copy made with `restore --as` could use the original's database if its own was not created, or if the backup had none
 - `restore` reported success when the database was not restored
 - `https://... is ready` could be shown before Nginx had opened port 443
+- Restoring over a site left its queue worker in the replaced folder, and `delete` no longer removed it
 - `restore` treated a backup file that had been renamed as a copy of the site
 - A backup failed if a file such as a log changed while it was read. A SQLite database that keeps changing still fails it, because the copy could be damaged
 

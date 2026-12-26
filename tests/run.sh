@@ -244,6 +244,20 @@ t "a copy uses its own SQLite file, never the original's" copy_sqlite
 renamed_file() { bk && mv "$F" "$T/backups/mine.tar.gz" && YES=true && cmd_restore "$T/backups/mine.tar.gz" --as shop.test &&
     grep -q '^DB_DATABASE=shop$' "$T/www/shop.test/.env" && grep -q 'import shop ' "$T/calls"; }
 t "a renamed backup file still restores its own site" renamed_file
+worker_stubs() {
+    worker_on() { echo "worker on $S_DOMAIN" >> "$T/calls"; S_worker=on; save_site; }
+    worker_off() { echo "worker off $S_DOMAIN" >> "$T/calls"; S_worker=off; save_site; }
+    YES=true
+}
+worker_kept() { worker_stubs; bk && load_site shop.test && worker_on && : > "$T/calls" && cmd_restore "$F" --as shop.test &&
+    grep -q 'worker on shop.test' "$T/calls" && load_site shop.test && [ "$S_worker" = on ]; }
+t "restoring over a site restarts its worker" worker_kept
+worker_copy() {
+    worker_stubs; bk && load_site shop.test && worker_on && rm -f "$F" && cmd_backup shop.test && : > "$T/calls" || return 1
+    cmd_restore "$T"/backups/shop.test_*.tar.gz --as copy.test && no grep -q 'worker on' "$T/calls" && load_site copy.test && [ "$S_worker" = off ] || return 1
+    worker_on; db_sql() { :; }; cmd_restore "$T"/backups/shop.test_*.tar.gz --as copy.test && grep -q 'worker off copy.test' "$T/calls" && load_site copy.test && [ "$S_worker" = off ]
+}
+t "a copy never gets a worker" worker_copy
 v3() { fresh; laravel "$T/x/shop_1_temp/shop"; rm -rf "$T/x/shop_1_temp/shop/vendor"; echo '-- v3' > "$T/x/shop_1_temp/db_dump.sql"
     tar -czf "$T/shop_1.tar.gz" -C "$T/x" shop_1_temp; cmd_restore "$T/shop_1.tar.gz" --as s.test && grep -q 'import shop -- v3' "$T/calls" && [ -f "$T/www/s.test/artisan" ]; }
 t "version 3 backups restore, database included" v3
