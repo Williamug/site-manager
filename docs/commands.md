@@ -2,7 +2,8 @@
 
 Run commands with `sudo`, or as root. Two options work everywhere:
 
-- `--yes` accepts the defaults without asking. For `delete` and `restore` it also confirms the action.
+- `--yes` accepts the defaults without asking. For `delete` and `restore` it also confirms the action,
+  except when a version 3 backup would overwrite a database.
 - `--dry-run` shows what would change without changing it.
 
 Commands that take a domain ask which site you mean if you leave it out.
@@ -83,7 +84,7 @@ Local certificates last 820 days and need `ssl renew` before then.
 Keeps Laravel's queue worker running and runs its scheduler every minute. Needs systemd.
 
 ### `permissions <domain or folder>`
-Repairs ownership and permissions.
+Repairs ownership and permissions. System folders, such as those in `/usr`, are refused.
 
 ### `logs <domain>`
 Follows the Nginx error log and Laravel's logs.
@@ -109,10 +110,14 @@ With `--yes` alone, files and database are kept.
 
 Includes the files and a local MySQL or MariaDB database. SQLite databases in the site folder are included too.
 The top-level `vendor` and `node_modules` folders are left out, and reinstalled on restore.
+Files that change during the backup, such as logs, give a warning. If a SQLite database keeps changing, the backup fails.
 
 ### `restore <file> [--as domain]`
 Restores files and database. An existing site folder is kept beside the restored one.
-Under a different domain, the copy gets its own database. Turn on HTTPS again afterwards with `ssl`.
+Under a different domain, the copy gets its own database. The original's database settings are switched off in the
+copy's `.env`, so if the backup has no database, such as one on another server, fill in new ones.
+A running queue worker is kept when you restore over the same site; a copy never gets one.
+Turn on HTTPS again afterwards with `ssl`. If the database cannot be restored, the command ends with an error.
 
 ## Files
 

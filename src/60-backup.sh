@@ -26,6 +26,7 @@ backup_one() {
     if [ -n "$db" ]; then task "Dump database $db" dump_database "$db" "$stage/.site-manager/database.sql" || { err "No backup was made"; return 1; }; fi
     # Only top-level vendor and node_modules: views/vendor and public/vendor are yours.
     ( umask 077 && task "Archive $S_DOMAIN" archive_stage "$stage" "$file" ) || { rm -f "$file"; return 1; }
+    [ ! -f "$stage/changed" ] || warn "Some files, such as logs, changed during the backup; the log lists them"
     rm -rf "$stage"; trap - EXIT
     ok "$file ($(du -h "$file" | cut -f1 | tr -d ' '))"
     if [ "$keep" -gt 0 ]; then
@@ -33,12 +34,34 @@ backup_one() {
         ls -1t "$dest/${S_DOMAIN}_"*.tar.gz | tail -n "+$((keep + 1))" | while IFS= read -r old; do rm -f "$old"; done
     fi
 }
+# GNU tar ends with 1 when files changed while it read them, which is normal for
+# the logs of a busy site, and with 2 when something is really wrong.
 archive_stage() {
-    local base
+    local base try rc
     base=$(basename "$S_path")
-    tar -czf "$2" --exclude="$base/vendor" --exclude="$base/node_modules" \
-        --exclude="$base/storage/framework/cache/data/*" --exclude="$base/storage/framework/views/*" \
-        -C "$1" .site-manager -C "$(dirname "$S_path")" "$base" && gzip -t "$2"
+    for try in 1 2; do
+        LC_ALL=C tar -czf "$2" --exclude="$base/vendor" --exclude="$base/node_modules" \
+            --exclude="$base/storage/framework/cache/data/*" --exclude="$base/storage/framework/views/*" \
+            -C "$1" .site-manager -C "$(dirname "$S_path")" "$base" 2> "$1/messages"
+        rc=$?
+        cat "$1/messages"
+        [ "$rc" -eq 0 ] && break
+        [ "$rc" -eq 1 ] || return "$rc"
+        if ! sqlite_changed "$1/messages" "$(dirname "$S_path")"; then : > "$1/changed"; break; fi
+        if [ "$try" = 2 ]; then echo "A SQLite database changed during the backup, so its copy could be damaged. Try again when the site is quiet"; return 1; fi
+        sleep 2
+    done
+    gzip -t "$2"
+}
+sqlite_changed() { # sqlite_changed TAR_MESSAGES DIR: is one of the changed files a SQLite database?
+    local file
+    while IFS= read -r file; do
+        file=${file#tar: }; file=${file%%: *}
+        file=${file%-wal}; file=${file%-shm}; file=${file%-journal}
+        case "$file" in *.sqlite | *.sqlite3 | *.db | *.db3) return 0 ;; esac
+        [ "$(head -c 15 "$2/$file" 2>/dev/null | tr -d '\0')" = "SQLite format 3" ] && return 0
+    done < "$1"
+    return 1
 }
 
 cmd_backup() {
@@ -87,7 +110,12 @@ restore_database() {
     valid_db_name "$name" || { err "Cannot restore the database: no usable name"; return 1; }
     db_connect || return 1
     if [ -n "$(db_sql "SELECT 1 FROM information_schema.tables WHERE table_schema = '$name' LIMIT 1")" ]; then
-        confirm_typed "Database $name already has tables; they will be overwritten." "$name" || return 1
+        if [ -n "$B_site" ]; then
+            confirm_typed "Database $name already has tables; they will be overwritten." "$name" || return 1
+        elif ! confirm_old_backup "$name"; then
+            warn "$S_path/.env still names database $name. If this is a copy of another site, change that before using it"
+            return 1
+        fi
     fi
     user=$(env_get "$S_path/.env" DB_USERNAME); pass=$(env_get "$S_path/.env" DB_PASSWORD)
     if [ -n "$user" ] && [ "$user" != root ] && [ -n "$pass" ]; then
@@ -100,8 +128,42 @@ restore_database() {
 }
 import_database() { "$(db_tool client)" "$1" < "$2"; }
 
+# Version 3 backups do not say which site they came from, so this may be the
+# database of another, live site. --yes is not enough.
+confirm_old_backup() {
+    if [ ! -t 0 ]; then
+        err "Database $1 already has tables, and this version 3 backup does not say which site it belongs to"
+        hint "To overwrite them, run this in a terminal and type the name; --yes is not enough here." >&2
+        return 1
+    fi
+    YES=false confirm_typed "Database $1 already has tables and may belong to another site; they will be overwritten." "$1"
+}
+
+# Until a copy has its own database it must have none: its .env, and Laravel's
+# cached copy of it, still hold the login of the original's.
+detach_database() {
+    local env="$S_path/.env" was db new
+    run rm -f "$S_path/bootstrap/cache/config.php" || return 1
+    if [ ! -f "$env" ]; then
+        [ "$S_type" = static ] || warn "There is no .env here; check that this copy's own settings do not name the original's database"
+        return 0
+    fi
+    was=$(kv_get "$B_site" path); db=$(env_get "$env" DB_DATABASE)
+    # Commented out, so env_set can fill the same lines in again.
+    new=$(awk '/^[ \t]*(export[ \t]+)?(DATABASE_URL|DB_(URL|HOST|PORT|SOCKET|DATABASE|USERNAME|PASSWORD)[A-Z0-9_]*)[ \t]*=/ {
+        sub(/^[ \t]*/, ""); print "# " $0; next} {print}' "$env") || return 1
+    printf '%s\n' "$new" > "$env" || return 1
+    [ "$(env_get "$env" DB_CONNECTION)" = sqlite ] || return 0
+    case "$db" in   # a SQLite file that came along in the copy can be used
+        "" | *..*) ;;
+        "$was"/*) env_set "$env" DB_DATABASE "$S_path/${db#"$was"/}" ;;
+        /*) ;;
+        *) env_set "$env" DB_DATABASE "$db" ;;
+    esac
+}
+
 cmd_restore() {
-    local file="" domain="" tmp key value old="" renamed=false
+    local file="" domain="" tmp key value old="" renamed=false failed=false
     while [ $# -gt 0 ]; do
         case "$1" in --as) domain=${2:-}; shift ;; -*) die "Unknown option for restore: $1" ;; *) file=$1 ;; esac
         shift
@@ -130,11 +192,17 @@ cmd_restore() {
             value=$(kv_get "$B_site" "$key")
             [ -n "$value" ] && printf -v "S_$key" '%s' "$value"
         done
-        # A copy under another name must not take over the original's database.
-        case "$(basename "$file")" in "$domain"_*) ;; *) renamed=true S_db='' S_db_user='' ;; esac
     fi
     S_path="$WEB_ROOT/$domain"
-    if site_exists "$domain"; then S_path=$( load_site "$domain"; echo "$S_path" ); fi
+    if site_exists "$domain"; then
+        S_path=$( load_site "$domain"; echo "$S_path" )
+        S_worker=$( load_site "$domain"; echo "$S_worker" )
+    fi
+    # A copy under another name must not take over the original's database.
+    # Going back to the same folder is no copy, whatever the file is called.
+    if [ -n "$B_site" ] && [ "$(kv_get "$B_site" path)" != "$S_path" ]; then
+        case "$(basename "$file")" in "$domain"_*) ;; *) renamed=true S_db='' S_db_user='' ;; esac
+    fi
     php_installed | grep -qx "$S_php" || S_php=$(php_default)
 
     if [ -n "$B_files" ]; then
@@ -148,6 +216,9 @@ cmd_restore() {
         ok "Files restored to $S_path"
         [ -n "$old" ] && hint "The previous files are in $old"
         [ -n "$B_site" ] || detect_type "$S_path"
+        if [ "$renamed" = true ]; then
+            detach_database || die "Could not separate $S_path from the original's database. Do not use it before changing its .env"
+        fi
     elif [ ! -d "$S_path" ]; then
         warn "This backup only has a database"
     fi
@@ -156,9 +227,12 @@ cmd_restore() {
             site_database && task "Restore database $S_db" import_database "$S_db" "$B_sql"
         else
             restore_database
-        fi || warn "The database was NOT restored"
+        fi || { failed=true; warn "The database was NOT restored"; }
     fi
-    if [ ! -d "$S_path" ]; then return 0; fi
+    if [ "$renamed" = true ] && [ -f "$S_path/.env" ] && [ -z "$(env_get "$S_path/.env" DB_DATABASE)" ]; then
+        hint "The original's database settings are switched off in $S_path/.env; fill in others if this copy needs a database."
+    fi
+    if [ ! -d "$S_path" ]; then [ "$failed" = false ]; return; fi
     if [ -f "$S_path/composer.json" ] && [ ! -d "$S_path/vendor" ]; then
         chown -Rh "$(owner_user):www-data" "$S_path"
         task "Install PHP dependencies" composer_install || warn "Run 'composer install' in $S_path"
@@ -168,5 +242,12 @@ cmd_restore() {
     is_local_domain "$domain" && hosts_add "$domain"
     apply_site || return 1
     set_app_url
+    # A running worker still uses the replaced folder. A copy must not have one:
+    # it would run the original's jobs a second time.
+    if [ "$S_worker" = on ]; then
+        if [ "$renamed" = false ] && [ "$S_type" = laravel ]; then worker_on || warn "Start the worker with: sudo site-manager worker $domain on"
+        else worker_off; fi
+    fi
+    if [ "$failed" = true ]; then err "http://$domain has its files back, but not its database"; return 1; fi
     ok "http://$domain is restored. For HTTPS run: sudo site-manager ssl $domain"
 }

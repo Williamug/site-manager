@@ -58,7 +58,7 @@ laravel() {
     echo view > "$1/resources/views/vendor/mail/a.php"
     printf 'APP_KEY=x\nDB_CONNECTION=mysql\nDB_DATABASE=shop\n' > "$1/.env"
 }
-mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+mode() { command stat -c %a "$1" 2>/dev/null || command stat -f %Lp "$1"; }
 vhost() { cat "$T/nginx/sites-available/$1"; }
 empty_site() { cmd_new "$1" --empty --no-ssl --no-db; }
 
@@ -106,8 +106,15 @@ rollback() {
 }
 t "a rejected nginx config is rolled back" rollback
 perms() { fresh; laravel "$T/www/l"; fix_permissions "$T/www/l" && [ "$(mode "$T/www/l/.env")" = 640 ] &&
-    [ -x "$T/www/l/vendor/bin/tool" ] && [ ! -x "$T/www/l/public/index.php" ] && [[ "$(mode "$T/www/l/storage/logs")" == *775 ]] && [ "$(mode "$T/www/l/public")" = 755 ]; }
+    [ -x "$T/www/l/vendor/bin/tool" ] && [ ! -x "$T/www/l/public/index.php" ] && [[ "$(mode "$T/www/l/storage/logs")" == *770 ]] && [ "$(mode "$T/www/l/public")" = 755 ]; }
 t "storage is writable, .env private, programs executable" perms
+private() {
+    fresh; laravel "$T/www/l"; echo secret > "$T/www/l/bootstrap/cache/config.php"; S_path="$T/www/l"
+    stat() { mode "$3"; }   # doctor uses the Linux form, which macOS lacks
+    chmod -R a+rX "$T/www/l"; open_folders || return 1
+    fix_permissions "$T/www/l"; [ "$(mode "$T/www/l/bootstrap/cache/config.php")" = 660 ] && no open_folders
+}
+t "Laravel's cached settings are private, and doctor checks it" private
 new_laravel() {
     fresh; MODE=$1; composer() { laravel .; printf 'APP_KEY=x\nAPP_ENV=local\nAPP_DEBUG=true\n' > .env; }
     cmd_new l.test --laravel --no-ssl --no-db && cat "$T/www/l.test/.env" && [ "$(env_get "$T/www/l.test/.env" APP_DEBUG)" = "$2" ]
@@ -138,6 +145,22 @@ del_unsure() { fresh; empty_site a.test; ( cmd_delete a.test --files ); [ -d "$T
 t "delete needs confirmation" del_unsure
 root_safe() { fresh; mkdir -p "$T/www/other"; reset_site bad.test; S_path="$T/www"; save_site; YES=true; cmd_delete bad.test --files; [ -d "$T/www/other" ]; }
 t "the whole web root can never be deleted" root_safe
+system_folders() {
+    local d; fresh
+    for d in / /etc /usr /usr/bin /usr/local /usr/share /bin /var/lib /var/log; do
+        # On macOS some of these are links into /private, which is not a Linux path.
+        case "$(cd "$d" 2>/dev/null && pwd -P)" in "" | /private/*) continue ;; esac
+        if ! unsafe_folder "$d"; then echo "allowed: $d"; return 1; fi
+    done
+    ln -s /usr/bin "$T/www/link"
+    if ! unsafe_folder "$T/www/link"; then echo "allowed a link to /usr/bin"; return 1; fi
+    ( fix_permissions() { :; }; cmd_permissions /usr/bin ) && return 1
+    return 0
+}
+t "system folders are never treated as sites" system_folders
+project_folders() { fresh; mkdir -p "$T/code/app" "$T/www/a.test/public"; no unsafe_folder "$T/code/app" && no unsafe_folder "$T/www/a.test" &&
+    WEB_ROOT=/usr/share && no unsafe_folder /usr/share/man; }
+t "project folders, and sites in any web root, are allowed" project_folders
 shared() { fresh; empty_site a.test; cmd_new b.test --link "$T/www/a.test" --no-ssl --no-db; YES=true; cmd_delete a.test --files; [ -d "$T/www/a.test" ]; }
 t "a folder used by another site is kept" shared
 
@@ -149,6 +172,18 @@ http2() { NGINX_V=1.27.1; reset_site a.test; S_ssl=self; render_vhost > "$T/v"; 
 t "newer nginx gets the new http2 setting" http2
 ssl_removed() { ssl_local && cmd_ssl off a.test && no grep -q 443 "$T/nginx/sites-available/a.test" && [ ! -e "$T/ssl/a.test.key" ]; }
 t "HTTPS can be turned off" ssl_removed
+live() {
+    fresh; reset_site a.test; S_ssl=self S_cert="$T/ssl/a.test.crt"
+    acme_reachable() { return 0; }   # the old nginx already answers on port 80
+    timeout() { shift; "$@"; }
+    openssl() { if [ "$1" = s_client ]; then cat "$T/served" 2>/dev/null; else command openssl "$@"; fi; }
+    local_certificate || return 1
+    rm -f "$T/served"; if site_is_live; then echo "live with nothing on port 443"; return 1; fi
+    cp "$S_cert" "$T/served"; site_is_live || return 1
+    local_certificate; if site_is_live; then echo "live with the old certificate"; return 1; fi
+    S_ssl=none; site_is_live
+}
+t "HTTPS is ready only when nginx serves the new certificate" live
 dev_names() { no is_local_domain x.dev && MODE=local && is_local_domain x.dev; }
 t ".dev is public on a server, local on a computer" dev_names
 unreachable() { fresh; certbot() { return 1; }; cmd_new shop.com --empty --no-db --ssl; vhost shop.com | grep -q 'listen 80' && no grep -q 443 "$T/nginx/sites-available/shop.com"; }
@@ -164,11 +199,71 @@ bk_private() { bk && [ "$(mode "$F")" = 600 ]; }
 t "backups are private" bk_private
 bk_fail() { dump_database() { return 1; }; ( bk ) && return 1; [ -z "$(ls "$T/backups")" ]; }
 t "a failed database dump fails the backup" bk_fail
+busy() { # busy STATUS FILE: tar makes the archive, then reports that FILE changed
+    BUSY=$1 BUSY_FILE=$2
+    tar() { command tar "$@" || return; [ "$1" = -czf ] || return 0; echo x >> "$T/tries"
+        echo "tar: $BUSY_FILE: file changed as we read it" >&2; return "$BUSY"; }
+    sleep() { :; }; rm -f "$T/tries"; bk
+}
+bk_busy() { busy 1 shop.test/storage/logs/laravel.log && command tar -tzf "$F" | grep -q artisan && [ "$(wc -l < "$T/tries")" -eq 1 ]; }
+t "a log that changes during a backup does not fail it" bk_busy
+bk_sqlite() { ( busy 1 shop.test/database/database.sqlite-wal ) && return 1; [ -z "$(ls "$T/backups")" ] && [ "$(wc -l < "$T/tries")" -eq 2 ]; }
+t "a SQLite database that keeps changing fails the backup" bk_sqlite
+bk_error() { ( busy 2 shop.test/x ) && return 1; [ -z "$(ls "$T/backups")" ]; }
+t "a real tar error fails the backup" bk_error
+sqlite_header() { mkdir -p "$T/x"; printf 'SQLite format 3\0rest' > "$T/x/data"; echo 'tar: data: file changed as we read it' > "$T/m"
+    sqlite_changed "$T/m" "$T/x" || return 1; echo text > "$T/x/data"; no sqlite_changed "$T/m" "$T/x"; }
+t "SQLite databases are recognised without a file ending" sqlite_header
 copy_as() { bk && cmd_restore "$F" --as copy.test && grep -q 'import copy_test' "$T/calls" && no grep -q 'import shop ' "$T/calls" && [ -d "$T/www/shop.test" ]; }
 t "restoring under a new name uses its own database" copy_as
+copy_env() { # copy_env ENV_TEXT: back up shop.test with this .env and a cached config, restore it as copy.test
+    bk || return 1
+    printf "$1" > "$T/www/shop.test/.env"; echo 'original password' > "$T/www/shop.test/bootstrap/cache/config.php"
+    rm -f "$T"/backups/*; cmd_backup shop.test || return 1
+    cmd_restore "$T"/backups/shop.test_*.tar.gz --as copy.test; RC=$?
+    E="$T/www/copy.test/.env"; cat "$E"
+    [ ! -e "$T/www/copy.test/bootstrap/cache/config.php" ] && [ -e "$T/www/shop.test/bootstrap/cache/config.php" ]
+}
+copy_no_db() {
+    db_create() { return 1; }
+    copy_env 'DB_CONNECTION=mysql\nDB_URL=mysql://u:p@localhost/shop\nDB_HOST=localhost\nDB_DATABASE=shop\nDB_USERNAME=u\nDB_PASSWORD=p\nDB_PREFIX=x_\n' &&
+        [ "$RC" -ne 0 ] && no grep -qE '^DB_(URL|HOST|DATABASE|USERNAME|PASSWORD)=' "$E" && grep -q '^DB_PREFIX=x_' "$E"
+}
+t "a copy whose database fails does not use the original's" copy_no_db
+copy_remote() { copy_env 'DB_CONNECTION=pgsql\n export DB_HOST=db.example.com\nDATABASE_URL=x\nDB_DATABASE=shop\n' &&
+    [ "$RC" -eq 0 ] && no grep -qE '^ *(export )?(DB_HOST|DATABASE_URL|DB_DATABASE)=' "$E"; }
+t "a copy of a site with a remote database is disconnected from it" copy_remote
+copy_ok() { copy_env 'DB_CONNECTION=mysql\nDB_URL=x\nDB_HOST=localhost\nDB_DATABASE=shop\nDB_PASSWORD=p\n' && [ "$RC" -eq 0 ] &&
+    grep -q '^DB_DATABASE=copy_test$' "$E" && no grep -qE '^DB_URL=|^DB_PASSWORD=p$' "$E"; }
+t "a copy gets the settings of its own database" copy_ok
+copy_sqlite() {
+    copy_env "DB_CONNECTION=sqlite\nDB_DATABASE=$T/www/shop.test/database/my.sqlite\n" && grep -qx "DB_DATABASE=$T/www/copy.test/database/my.sqlite" "$E" || return 1
+    copy_env "DB_CONNECTION=sqlite\nDB_DATABASE=/srv/shared.sqlite\n" && no grep -q '^DB_DATABASE=' "$E"
+}
+t "a copy uses its own SQLite file, never the original's" copy_sqlite
+renamed_file() { bk && mv "$F" "$T/backups/mine.tar.gz" && YES=true && cmd_restore "$T/backups/mine.tar.gz" --as shop.test &&
+    grep -q '^DB_DATABASE=shop$' "$T/www/shop.test/.env" && grep -q 'import shop ' "$T/calls"; }
+t "a renamed backup file still restores its own site" renamed_file
+worker_stubs() {
+    worker_on() { echo "worker on $S_DOMAIN" >> "$T/calls"; S_worker=on; save_site; }
+    worker_off() { echo "worker off $S_DOMAIN" >> "$T/calls"; S_worker=off; save_site; }
+    YES=true
+}
+worker_kept() { worker_stubs; bk && load_site shop.test && worker_on && : > "$T/calls" && cmd_restore "$F" --as shop.test &&
+    grep -q 'worker on shop.test' "$T/calls" && load_site shop.test && [ "$S_worker" = on ]; }
+t "restoring over a site restarts its worker" worker_kept
+worker_copy() {
+    worker_stubs; bk && load_site shop.test && worker_on && rm -f "$F" && cmd_backup shop.test && : > "$T/calls" || return 1
+    cmd_restore "$T"/backups/shop.test_*.tar.gz --as copy.test && no grep -q 'worker on' "$T/calls" && load_site copy.test && [ "$S_worker" = off ] || return 1
+    worker_on; db_sql() { :; }; cmd_restore "$T"/backups/shop.test_*.tar.gz --as copy.test && grep -q 'worker off copy.test' "$T/calls" && load_site copy.test && [ "$S_worker" = off ]
+}
+t "a copy never gets a worker" worker_copy
 v3() { fresh; laravel "$T/x/shop_1_temp/shop"; rm -rf "$T/x/shop_1_temp/shop/vendor"; echo '-- v3' > "$T/x/shop_1_temp/db_dump.sql"
     tar -czf "$T/shop_1.tar.gz" -C "$T/x" shop_1_temp; cmd_restore "$T/shop_1.tar.gz" --as s.test && grep -q 'import shop -- v3' "$T/calls" && [ -f "$T/www/s.test/artisan" ]; }
 t "version 3 backups restore, database included" v3
+v3_live() { db_sql() { case "$1" in *information_schema*) echo 1 ;; esac; }; YES=true; v3 && return 1
+    no grep -q import "$T/calls" && [ -f "$T/www/s.test/artisan" ]; }
+t "a version 3 backup never overwrites a database with only --yes" v3_live
 bk_keep() { bk || return 1; local i; for i in 1 2 3; do touch -t "20200${i}010000" "$T/backups/shop.test_2020010${i}_000000.tar.gz"; done
     load_site shop.test; sleep 1; backup_one "$T/backups" 2; ls "$T/backups"; [ "$(ls "$T/backups" | wc -l)" -eq 2 ] && [ -e "$F" ]; }
 t "--keep removes only older backups" bk_keep

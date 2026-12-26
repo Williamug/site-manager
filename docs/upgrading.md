@@ -35,6 +35,7 @@ the programs you have.
 ## Worth knowing
 
 - **Old backups:** version 4 restores them, including the database, which version 3 saved but did not restore.
+  If the database already has tables, you must type its name in a terminal; `--yes` is not enough.
   They may lack `resources/views/vendor` and `public/vendor`, which version 3 left out. Make new backups.
 - **Databases:** version 4 only knows a database if it created it or finds it in `.env`. Check that `backup` mentions yours.
 - **New sites** go in a folder named after the domain, not the project.
