@@ -1631,8 +1631,31 @@ restore_database() {
 }
 import_database() { "$(db_tool client)" "$1" < "$2"; }
 
+# Until a copy has its own database it must have none: its .env, and Laravel's
+# cached copy of it, still hold the login of the original's.
+detach_database() {
+    local env="$S_path/.env" was db new
+    run rm -f "$S_path/bootstrap/cache/config.php" || return 1
+    if [ ! -f "$env" ]; then
+        [ "$S_type" = static ] || warn "There is no .env here; check that this copy's own settings do not name the original's database"
+        return 0
+    fi
+    was=$(kv_get "$B_site" path); db=$(env_get "$env" DB_DATABASE)
+    # Commented out, so env_set can fill the same lines in again.
+    new=$(awk '/^[ \t]*(export[ \t]+)?(DATABASE_URL|DB_(URL|HOST|PORT|SOCKET|DATABASE|USERNAME|PASSWORD)[A-Z0-9_]*)[ \t]*=/ {
+        sub(/^[ \t]*/, ""); print "# " $0; next} {print}' "$env") || return 1
+    printf '%s\n' "$new" > "$env" || return 1
+    [ "$(env_get "$env" DB_CONNECTION)" = sqlite ] || return 0
+    case "$db" in   # a SQLite file that came along in the copy can be used
+        "" | *..*) ;;
+        "$was"/*) env_set "$env" DB_DATABASE "$S_path/${db#"$was"/}" ;;
+        /*) ;;
+        *) env_set "$env" DB_DATABASE "$db" ;;
+    esac
+}
+
 cmd_restore() {
-    local file="" domain="" tmp key value old="" renamed=false
+    local file="" domain="" tmp key value old="" renamed=false failed=false
     while [ $# -gt 0 ]; do
         case "$1" in --as) domain=${2:-}; shift ;; -*) die "Unknown option for restore: $1" ;; *) file=$1 ;; esac
         shift
@@ -1661,11 +1684,14 @@ cmd_restore() {
             value=$(kv_get "$B_site" "$key")
             [ -n "$value" ] && printf -v "S_$key" '%s' "$value"
         done
-        # A copy under another name must not take over the original's database.
-        case "$(basename "$file")" in "$domain"_*) ;; *) renamed=true S_db='' S_db_user='' ;; esac
     fi
     S_path="$WEB_ROOT/$domain"
     if site_exists "$domain"; then S_path=$( load_site "$domain"; echo "$S_path" ); fi
+    # A copy under another name must not take over the original's database.
+    # Going back to the same folder is no copy, whatever the file is called.
+    if [ -n "$B_site" ] && [ "$(kv_get "$B_site" path)" != "$S_path" ]; then
+        case "$(basename "$file")" in "$domain"_*) ;; *) renamed=true S_db='' S_db_user='' ;; esac
+    fi
     php_installed | grep -qx "$S_php" || S_php=$(php_default)
 
     if [ -n "$B_files" ]; then
@@ -1679,6 +1705,9 @@ cmd_restore() {
         ok "Files restored to $S_path"
         [ -n "$old" ] && hint "The previous files are in $old"
         [ -n "$B_site" ] || detect_type "$S_path"
+        if [ "$renamed" = true ]; then
+            detach_database || die "Could not separate $S_path from the original's database. Do not use it before changing its .env"
+        fi
     elif [ ! -d "$S_path" ]; then
         warn "This backup only has a database"
     fi
@@ -1687,9 +1716,12 @@ cmd_restore() {
             site_database && task "Restore database $S_db" import_database "$S_db" "$B_sql"
         else
             restore_database
-        fi || warn "The database was NOT restored"
+        fi || { failed=true; warn "The database was NOT restored"; }
     fi
-    if [ ! -d "$S_path" ]; then return 0; fi
+    if [ "$renamed" = true ] && [ -f "$S_path/.env" ] && [ -z "$(env_get "$S_path/.env" DB_DATABASE)" ]; then
+        hint "The original's database settings are switched off in $S_path/.env; fill in others if this copy needs a database."
+    fi
+    if [ ! -d "$S_path" ]; then [ "$failed" = false ]; return; fi
     if [ -f "$S_path/composer.json" ] && [ ! -d "$S_path/vendor" ]; then
         chown -Rh "$(owner_user):www-data" "$S_path"
         task "Install PHP dependencies" composer_install || warn "Run 'composer install' in $S_path"
@@ -1699,6 +1731,7 @@ cmd_restore() {
     is_local_domain "$domain" && hosts_add "$domain"
     apply_site || return 1
     set_app_url
+    if [ "$failed" = true ]; then err "http://$domain has its files back, but not its database"; return 1; fi
     ok "http://$domain is restored. For HTTPS run: sudo site-manager ssl $domain"
 }
 

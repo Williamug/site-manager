@@ -182,6 +182,34 @@ bk_fail() { dump_database() { return 1; }; ( bk ) && return 1; [ -z "$(ls "$T/ba
 t "a failed database dump fails the backup" bk_fail
 copy_as() { bk && cmd_restore "$F" --as copy.test && grep -q 'import copy_test' "$T/calls" && no grep -q 'import shop ' "$T/calls" && [ -d "$T/www/shop.test" ]; }
 t "restoring under a new name uses its own database" copy_as
+copy_env() { # copy_env ENV_TEXT: back up shop.test with this .env and a cached config, restore it as copy.test
+    bk || return 1
+    printf "$1" > "$T/www/shop.test/.env"; echo 'original password' > "$T/www/shop.test/bootstrap/cache/config.php"
+    rm -f "$T"/backups/*; cmd_backup shop.test || return 1
+    cmd_restore "$T"/backups/shop.test_*.tar.gz --as copy.test; RC=$?
+    E="$T/www/copy.test/.env"; cat "$E"
+    [ ! -e "$T/www/copy.test/bootstrap/cache/config.php" ] && [ -e "$T/www/shop.test/bootstrap/cache/config.php" ]
+}
+copy_no_db() {
+    db_create() { return 1; }
+    copy_env 'DB_CONNECTION=mysql\nDB_URL=mysql://u:p@localhost/shop\nDB_HOST=localhost\nDB_DATABASE=shop\nDB_USERNAME=u\nDB_PASSWORD=p\nDB_PREFIX=x_\n' &&
+        [ "$RC" -ne 0 ] && no grep -qE '^DB_(URL|HOST|DATABASE|USERNAME|PASSWORD)=' "$E" && grep -q '^DB_PREFIX=x_' "$E"
+}
+t "a copy whose database fails does not use the original's" copy_no_db
+copy_remote() { copy_env 'DB_CONNECTION=pgsql\n export DB_HOST=db.example.com\nDATABASE_URL=x\nDB_DATABASE=shop\n' &&
+    [ "$RC" -eq 0 ] && no grep -qE '^ *(export )?(DB_HOST|DATABASE_URL|DB_DATABASE)=' "$E"; }
+t "a copy of a site with a remote database is disconnected from it" copy_remote
+copy_ok() { copy_env 'DB_CONNECTION=mysql\nDB_URL=x\nDB_HOST=localhost\nDB_DATABASE=shop\nDB_PASSWORD=p\n' && [ "$RC" -eq 0 ] &&
+    grep -q '^DB_DATABASE=copy_test$' "$E" && no grep -qE '^DB_URL=|^DB_PASSWORD=p$' "$E"; }
+t "a copy gets the settings of its own database" copy_ok
+copy_sqlite() {
+    copy_env "DB_CONNECTION=sqlite\nDB_DATABASE=$T/www/shop.test/database/my.sqlite\n" && grep -qx "DB_DATABASE=$T/www/copy.test/database/my.sqlite" "$E" || return 1
+    copy_env "DB_CONNECTION=sqlite\nDB_DATABASE=/srv/shared.sqlite\n" && no grep -q '^DB_DATABASE=' "$E"
+}
+t "a copy uses its own SQLite file, never the original's" copy_sqlite
+renamed_file() { bk && mv "$F" "$T/backups/mine.tar.gz" && YES=true && cmd_restore "$T/backups/mine.tar.gz" --as shop.test &&
+    grep -q '^DB_DATABASE=shop$' "$T/www/shop.test/.env" && grep -q 'import shop ' "$T/calls"; }
+t "a renamed backup file still restores its own site" renamed_file
 v3() { fresh; laravel "$T/x/shop_1_temp/shop"; rm -rf "$T/x/shop_1_temp/shop/vendor"; echo '-- v3' > "$T/x/shop_1_temp/db_dump.sql"
     tar -czf "$T/shop_1.tar.gz" -C "$T/x" shop_1_temp; cmd_restore "$T/shop_1.tar.gz" --as s.test && grep -q 'import shop -- v3' "$T/calls" && [ -f "$T/www/s.test/artisan" ]; }
 t "version 3 backups restore, database included" v3
