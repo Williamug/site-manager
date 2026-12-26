@@ -187,6 +187,21 @@ bk_private() { bk && [ "$(mode "$F")" = 600 ]; }
 t "backups are private" bk_private
 bk_fail() { dump_database() { return 1; }; ( bk ) && return 1; [ -z "$(ls "$T/backups")" ]; }
 t "a failed database dump fails the backup" bk_fail
+busy() { # busy STATUS FILE: tar makes the archive, then reports that FILE changed
+    BUSY=$1 BUSY_FILE=$2
+    tar() { command tar "$@" || return; [ "$1" = -czf ] || return 0; echo x >> "$T/tries"
+        echo "tar: $BUSY_FILE: file changed as we read it" >&2; return "$BUSY"; }
+    sleep() { :; }; rm -f "$T/tries"; bk
+}
+bk_busy() { busy 1 shop.test/storage/logs/laravel.log && command tar -tzf "$F" | grep -q artisan && [ "$(wc -l < "$T/tries")" -eq 1 ]; }
+t "a log that changes during a backup does not fail it" bk_busy
+bk_sqlite() { ( busy 1 shop.test/database/database.sqlite-wal ) && return 1; [ -z "$(ls "$T/backups")" ] && [ "$(wc -l < "$T/tries")" -eq 2 ]; }
+t "a SQLite database that keeps changing fails the backup" bk_sqlite
+bk_error() { ( busy 2 shop.test/x ) && return 1; [ -z "$(ls "$T/backups")" ]; }
+t "a real tar error fails the backup" bk_error
+sqlite_header() { mkdir -p "$T/x"; printf 'SQLite format 3\0rest' > "$T/x/data"; echo 'tar: data: file changed as we read it' > "$T/m"
+    sqlite_changed "$T/m" "$T/x" || return 1; echo text > "$T/x/data"; no sqlite_changed "$T/m" "$T/x"; }
+t "SQLite databases are recognised without a file ending" sqlite_header
 copy_as() { bk && cmd_restore "$F" --as copy.test && grep -q 'import copy_test' "$T/calls" && no grep -q 'import shop ' "$T/calls" && [ -d "$T/www/shop.test" ]; }
 t "restoring under a new name uses its own database" copy_as
 copy_env() { # copy_env ENV_TEXT: back up shop.test with this .env and a cached config, restore it as copy.test

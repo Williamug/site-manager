@@ -26,6 +26,7 @@ backup_one() {
     if [ -n "$db" ]; then task "Dump database $db" dump_database "$db" "$stage/.site-manager/database.sql" || { err "No backup was made"; return 1; }; fi
     # Only top-level vendor and node_modules: views/vendor and public/vendor are yours.
     ( umask 077 && task "Archive $S_DOMAIN" archive_stage "$stage" "$file" ) || { rm -f "$file"; return 1; }
+    [ ! -f "$stage/changed" ] || warn "Some files, such as logs, changed during the backup; the log lists them"
     rm -rf "$stage"; trap - EXIT
     ok "$file ($(du -h "$file" | cut -f1 | tr -d ' '))"
     if [ "$keep" -gt 0 ]; then
@@ -33,12 +34,34 @@ backup_one() {
         ls -1t "$dest/${S_DOMAIN}_"*.tar.gz | tail -n "+$((keep + 1))" | while IFS= read -r old; do rm -f "$old"; done
     fi
 }
+# GNU tar ends with 1 when files changed while it read them, which is normal for
+# the logs of a busy site, and with 2 when something is really wrong.
 archive_stage() {
-    local base
+    local base try rc
     base=$(basename "$S_path")
-    tar -czf "$2" --exclude="$base/vendor" --exclude="$base/node_modules" \
-        --exclude="$base/storage/framework/cache/data/*" --exclude="$base/storage/framework/views/*" \
-        -C "$1" .site-manager -C "$(dirname "$S_path")" "$base" && gzip -t "$2"
+    for try in 1 2; do
+        LC_ALL=C tar -czf "$2" --exclude="$base/vendor" --exclude="$base/node_modules" \
+            --exclude="$base/storage/framework/cache/data/*" --exclude="$base/storage/framework/views/*" \
+            -C "$1" .site-manager -C "$(dirname "$S_path")" "$base" 2> "$1/messages"
+        rc=$?
+        cat "$1/messages"
+        [ "$rc" -eq 0 ] && break
+        [ "$rc" -eq 1 ] || return "$rc"
+        if ! sqlite_changed "$1/messages" "$(dirname "$S_path")"; then : > "$1/changed"; break; fi
+        if [ "$try" = 2 ]; then echo "A SQLite database changed during the backup, so its copy could be damaged. Try again when the site is quiet"; return 1; fi
+        sleep 2
+    done
+    gzip -t "$2"
+}
+sqlite_changed() { # sqlite_changed TAR_MESSAGES DIR: is one of the changed files a SQLite database?
+    local file
+    while IFS= read -r file; do
+        file=${file#tar: }; file=${file%%: *}
+        file=${file%-wal}; file=${file%-shm}; file=${file%-journal}
+        case "$file" in *.sqlite | *.sqlite3 | *.db | *.db3) return 0 ;; esac
+        [ "$(head -c 15 "$2/$file" 2>/dev/null | tr -d '\0')" = "SQLite format 3" ] && return 0
+    done < "$1"
+    return 1
 }
 
 cmd_backup() {
