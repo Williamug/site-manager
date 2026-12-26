@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.1] - 2026-12-27
+
+Safety fixes. After updating, run `sudo site-manager doctor`: it names the sites whose permissions need repair.
+
+### Fixed
+- `/usr/bin`, `/usr/local`, `/var/lib` and other system folders were accepted as sites, so `permissions` could change their owner
+- A copy made with `restore --as` could use the original's database if its own was not created, or if the backup had none
+- `restore` reported success when the database was not restored
+- `restore` treated a backup file that had been renamed as a copy of the site
+- A backup failed if a file such as a log changed while it was read. A SQLite database that keeps changing still fails it, because the copy could be damaged
+
+### Security
+- Laravel's logs, sessions, SQLite files and cached settings, which include passwords, could be read by every user on the server
+- A version 3 backup no longer overwrites a database that has tables with only `--yes`; its name must be typed
 ## [4.0.0] - 2026-12-17
 
 Rewritten from the ground up for both VPS/cloud servers and local Linux computers.

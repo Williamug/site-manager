@@ -9,7 +9,7 @@ set -uo pipefail
 # No `set -e`: every step checks its own result, so one failure never ends the
 # program silently. Must stay bash 3.2 compatible (`remote` also runs on macOS).
 
-VERSION="4.0.0"
+VERSION="4.0.1"
 REPO="Williamug/site-manager"
 MARKER="# Managed by site-manager"
 
