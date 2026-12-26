@@ -58,7 +58,7 @@ laravel() {
     echo view > "$1/resources/views/vendor/mail/a.php"
     printf 'APP_KEY=x\nDB_CONNECTION=mysql\nDB_DATABASE=shop\n' > "$1/.env"
 }
-mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+mode() { command stat -c %a "$1" 2>/dev/null || command stat -f %Lp "$1"; }
 vhost() { cat "$T/nginx/sites-available/$1"; }
 empty_site() { cmd_new "$1" --empty --no-ssl --no-db; }
 
@@ -106,8 +106,15 @@ rollback() {
 }
 t "a rejected nginx config is rolled back" rollback
 perms() { fresh; laravel "$T/www/l"; fix_permissions "$T/www/l" && [ "$(mode "$T/www/l/.env")" = 640 ] &&
-    [ -x "$T/www/l/vendor/bin/tool" ] && [ ! -x "$T/www/l/public/index.php" ] && [[ "$(mode "$T/www/l/storage/logs")" == *775 ]] && [ "$(mode "$T/www/l/public")" = 755 ]; }
+    [ -x "$T/www/l/vendor/bin/tool" ] && [ ! -x "$T/www/l/public/index.php" ] && [[ "$(mode "$T/www/l/storage/logs")" == *770 ]] && [ "$(mode "$T/www/l/public")" = 755 ]; }
 t "storage is writable, .env private, programs executable" perms
+private() {
+    fresh; laravel "$T/www/l"; echo secret > "$T/www/l/bootstrap/cache/config.php"; S_path="$T/www/l"
+    stat() { mode "$3"; }   # doctor uses the Linux form, which macOS lacks
+    chmod -R a+rX "$T/www/l"; open_folders || return 1
+    fix_permissions "$T/www/l"; [ "$(mode "$T/www/l/bootstrap/cache/config.php")" = 660 ] && no open_folders
+}
+t "Laravel's cached settings are private, and doctor checks it" private
 new_laravel() {
     fresh; MODE=$1; composer() { laravel .; printf 'APP_KEY=x\nAPP_ENV=local\nAPP_DEBUG=true\n' > .env; }
     cmd_new l.test --laravel --no-ssl --no-db && cat "$T/www/l.test/.env" && [ "$(env_get "$T/www/l.test/.env" APP_DEBUG)" = "$2" ]

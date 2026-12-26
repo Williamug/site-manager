@@ -276,7 +276,9 @@ env_set() { # keeps position, owner and mode; also fills in "# KEY=" lines
 
 # ----- permissions ----------------------------------------------------------
 # You own the files, the web server can read them, and it can write only where
-# the app needs it. Programs such as vendor/bin/* stay executable.
+# the app needs it. Programs such as vendor/bin/* stay executable. Laravel's
+# writable folders are closed to other users: logs, sessions, SQLite files and
+# the cached configuration (a copy of .env) are in them.
 fix_permissions() {
     local dir=$1 user sub
     user=$(owner_user)
@@ -286,7 +288,7 @@ fix_permissions() {
         run chmod u+x "$dir/artisan"
         for sub in storage bootstrap/cache database; do
             [ -d "$dir/$sub" ] || [ "$DRY" = true ] || continue
-            run chown -Rh "$user:www-data" "$dir/$sub" && run chmod -R u=rwX,g=rwX,o=rX "$dir/$sub" &&
+            run chown -Rh "$user:www-data" "$dir/$sub" && run chmod -R u=rwX,g=rwX,o= "$dir/$sub" &&
                 run find "$dir/$sub" -type d -exec chmod g+s {} + || return 1
         done
     fi

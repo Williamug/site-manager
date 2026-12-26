@@ -918,7 +918,9 @@ env_set() { # keeps position, owner and mode; also fills in "# KEY=" lines
 
 # ----- permissions ----------------------------------------------------------
 # You own the files, the web server can read them, and it can write only where
-# the app needs it. Programs such as vendor/bin/* stay executable.
+# the app needs it. Programs such as vendor/bin/* stay executable. Laravel's
+# writable folders are closed to other users: logs, sessions, SQLite files and
+# the cached configuration (a copy of .env) are in them.
 fix_permissions() {
     local dir=$1 user sub
     user=$(owner_user)
@@ -928,7 +930,7 @@ fix_permissions() {
         run chmod u+x "$dir/artisan"
         for sub in storage bootstrap/cache database; do
             [ -d "$dir/$sub" ] || [ "$DRY" = true ] || continue
-            run chown -Rh "$user:www-data" "$dir/$sub" && run chmod -R u=rwX,g=rwX,o=rX "$dir/$sub" &&
+            run chown -Rh "$user:www-data" "$dir/$sub" && run chmod -R u=rwX,g=rwX,o= "$dir/$sub" &&
                 run find "$dir/$sub" -type d -exec chmod g+s {} + || return 1
         done
     fi
@@ -1765,6 +1767,14 @@ check_tool() { # check_tool "Name" command version-command...
     ok "$name ${version:-installed}"
 }
 
+open_folders() { # can other users enter Laravel's private folders?
+    local sub
+    for sub in storage bootstrap/cache database; do
+        case "$(stat -c %a "$S_path/$sub" 2>/dev/null)" in *[1-7]) return 0 ;; esac
+    done
+    return 1
+}
+
 cmd_doctor() {
     local v name days code used mode
     title "System"
@@ -1813,6 +1823,9 @@ cmd_doctor() {
         fi
         mode=$(stat -c %a "$S_path/.env" 2>/dev/null)
         case "$mode" in *[4567]) problem "Any user on this machine can read .env" "sudo site-manager permissions $name" ;; esac
+        if [ "$S_type" = laravel ] && open_folders; then
+            problem "Any user on this machine can read Laravel's logs or cached settings" "sudo site-manager permissions $name"
+        fi
         if [ "$S_ssl" != none ] && { [ -r "$S_cert" ] || [ "$(id -u)" -eq 0 ]; }; then
             if ! days=$(cert_days_left "$S_cert"); then problem "Certificate is missing" "sudo site-manager ssl $name"
             elif [ "$days" -lt 14 ]; then problem "Certificate has $days days left" "sudo site-manager ssl renew $name"
