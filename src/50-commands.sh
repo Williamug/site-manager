@@ -111,7 +111,7 @@ HTML
 }
 
 cmd_new() {
-    local domain="" source="" value="" folder="" php="" want_db=ask want_ssl=ask aliases="" created=false email=""
+    local domain="" source="" value="" folder="" php="" want_db=ask want_ssl=ask aliases="" created=false email="" name names="" other
     while [ $# -gt 0 ]; do
         case "$1" in
             --laravel) source=laravel ;;
@@ -138,7 +138,14 @@ cmd_new() {
     fi
     need_domain "$domain"
     site_exists "$domain" && die "$domain already exists. Remove it first with: site-manager delete $domain"
-    for value_alias in $aliases; do need_domain "$value_alias"; done
+    if other=$(name_taken "$domain" ""); then die "$domain is already an alias of $other"; fi
+    for name in $aliases; do
+        need_domain "$name"
+        case " $domain $names " in *" $name "*) continue ;; esac   # given twice
+        if other=$(name_taken "$name" ""); then die "$name already belongs to $other"; fi
+        names="${names:+$names }$name"
+    done
+    aliases=$names
     if [ -z "$source" ]; then
         interactive || die "Say where the site comes from: --laravel, --empty, --git URL, --copy DIR or --link DIR"
         choose "Where does the site come from?" 1 "laravel|A new Laravel project" "git|A Git repository" \

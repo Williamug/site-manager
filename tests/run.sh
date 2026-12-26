@@ -93,6 +93,15 @@ public_hosts() { fresh; empty_site shop.com && no hosts_has shop.com; }
 t "a public site is not put in hosts on a server" public_hosts
 bad_folder() { local f; fresh; for f in .. . a/b .x; do ( cmd_new a.test --empty --folder "$f" ) && return 1; done; return 0; }
 t "folders outside the web root are refused" bad_folder
+taken() {
+    fresh; cmd_new a.test --empty --alias www.a.test --no-ssl --no-db || return 1
+    ( cmd_new b.test --empty --alias a.test --no-ssl --no-db ) && return 1
+    ( cmd_new b.test --empty --alias www.a.test --no-ssl --no-db ) && return 1
+    ( cmd_new www.a.test --empty --no-ssl --no-db ) && return 1
+    [ ! -e "$T/www/b.test" ] && [ "$(list_sites)" = a.test ] || return 1
+    cmd_new b.test --empty --alias c.test --alias c.test --alias b.test --no-ssl --no-db && load_site b.test && [ "$S_aliases" = c.test ]
+}
+t "a name used by another site is refused" taken
 keeps() { fresh; mkdir -p "$T/www/a.test"; echo mine > "$T/www/a.test/index.php"; ( empty_site a.test ); [ "$(cat "$T/www/a.test/index.php")" = mine ]; }
 t "an existing folder is never overwritten" keeps
 linked() { fresh; laravel "$T/code/shop"; cmd_new shop.com --link "$T/code/shop" --php 8.3 --no-ssl --no-db && load_site shop.com &&

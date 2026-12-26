@@ -685,6 +685,16 @@ list_sites() {
     done | sort -u
 }
 
+# Which other site already answers to this name?
+name_taken() { # name_taken NAME SITE_TO_IGNORE -> prints the site
+    local site
+    for site in $(list_sites); do
+        [ "$site" = "$2" ] && continue
+        if ( load_site "$site"; case " $S_DOMAIN $S_aliases " in *" $1 "*) exit 0 ;; esac; exit 1 ) 2>/dev/null; then echo "$site"; return 0; fi
+    done
+    return 1
+}
+
 S_KEYS="path public type php ssl cert key aliases db db_user worker"
 reset_site() {
     S_DOMAIN=$1 S_path='' S_public='' S_type=php S_php='' S_ssl=none S_cert='' S_key=''
@@ -1252,7 +1262,7 @@ HTML
 }
 
 cmd_new() {
-    local domain="" source="" value="" folder="" php="" want_db=ask want_ssl=ask aliases="" created=false email=""
+    local domain="" source="" value="" folder="" php="" want_db=ask want_ssl=ask aliases="" created=false email="" name names="" other
     while [ $# -gt 0 ]; do
         case "$1" in
             --laravel) source=laravel ;;
@@ -1279,7 +1289,14 @@ cmd_new() {
     fi
     need_domain "$domain"
     site_exists "$domain" && die "$domain already exists. Remove it first with: site-manager delete $domain"
-    for value_alias in $aliases; do need_domain "$value_alias"; done
+    if other=$(name_taken "$domain" ""); then die "$domain is already an alias of $other"; fi
+    for name in $aliases; do
+        need_domain "$name"
+        case " $domain $names " in *" $name "*) continue ;; esac   # given twice
+        if other=$(name_taken "$name" ""); then die "$name already belongs to $other"; fi
+        names="${names:+$names }$name"
+    done
+    aliases=$names
     if [ -z "$source" ]; then
         interactive || die "Say where the site comes from: --laravel, --empty, --git URL, --copy DIR or --link DIR"
         choose "Where does the site come from?" 1 "laravel|A new Laravel project" "git|A Git repository" \

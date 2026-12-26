@@ -28,6 +28,16 @@ list_sites() {
     done | sort -u
 }
 
+# Which other site already answers to this name?
+name_taken() { # name_taken NAME SITE_TO_IGNORE -> prints the site
+    local site
+    for site in $(list_sites); do
+        [ "$site" = "$2" ] && continue
+        if ( load_site "$site"; case " $S_DOMAIN $S_aliases " in *" $1 "*) exit 0 ;; esac; exit 1 ) 2>/dev/null; then echo "$site"; return 0; fi
+    done
+    return 1
+}
+
 S_KEYS="path public type php ssl cert key aliases db db_user worker"
 reset_site() {
     S_DOMAIN=$1 S_path='' S_public='' S_type=php S_php='' S_ssl=none S_cert='' S_key=''
