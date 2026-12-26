@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: ./tests/run.sh
-      - run: shellcheck -S error site-manager.sh install.sh build.sh tests/run.sh
+      - run: shellcheck -S error site-manager.sh install.sh build.sh tests/run.sh tests/smoke.sh tests/container.sh
 
   # Real installs on clean systems: logged in as root, no sudo, no systemd.
   setup:
@@ -29,19 +29,9 @@ jobs:
           - { image: "debian:12", db: mariadb }
           - { image: "debian:13", db: mariadb }
     name: setup (${{ matrix.image }}, ${{ matrix.db }})
-    container:
-      # The official images, from a mirror that needs no Docker Hub login
-      image: public.ecr.aws/docker/library/${{ matrix.image }}
-      options: --init   # clears finished processes, which the MySQL installer waits for
     steps:
       - uses: actions/checkout@v4
-      - name: Set up the server
-        run: bash site-manager.sh setup --yes --env server --php 8.4 --db ${{ matrix.db }} --node 24 --no-firewall
-      - name: Use it
-        run: bash tests/smoke.sh
-      - name: Log
-        if: failure()
-        run: tail -n 300 /var/log/site-manager/site-manager.log
+      - run: ./tests/container.sh ${{ matrix.image }} ${{ matrix.db }}
 
   # A full virtual machine with systemd and a firewall, like a VPS.
   setup-vm:

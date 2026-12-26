@@ -66,6 +66,7 @@ sm delete copy.test --files --drop-db
 if [ -d /run/systemd/system ]; then
     sm restore "$(ls /var/backups/sites/app.test_*.tar.gz)" --as app.test
     sleep 3
+    page https://app.test "Laravel"
     systemctl is-active "$worker"
     [ "$(readlink "/proc/$(systemctl show -p MainPID --value "$worker")/cwd")" = /var/www/app.test ]
 fi
@@ -78,6 +79,55 @@ fi
 [ ! -e /var/www/app.test ]
 sm restore "$(ls /var/backups/sites/app.test_*.tar.gz)" --as app.test
 page http://app.test "Laravel"
+
+# ----- PHP versions
+code() { curl -sk -o /dev/null -w '%{http_code}' "$1"; }
+sm php install 8.3
+if sm php app.test 8.3; then echo "Laravel was put on a PHP version its packages do not support"; exit 1; fi
+page http://app.test "Laravel"
+echo '<?php echo PHP_VERSION;' > /var/www/plain.test/index.php
+rm /var/www/plain.test/index.html
+sm php plain.test 8.3
+page http://plain.test "8.3."
+sm php plain.test 8.4
+echo '<?php if (PHP_VERSION_ID < 80400) { http_response_code(500); } echo PHP_VERSION;' > /var/www/plain.test/index.php
+if sm php plain.test 8.3; then echo "A PHP version that breaks the site was kept"; exit 1; fi
+page http://plain.test "8.4."
+
+# ----- deploy, from a repository on this machine
+owner=$(stat -c %U /var/www)
+as_owner() { runuser -u "$owner" -- "$@"; }
+up=$(as_owner mktemp -d)
+commit() { as_owner git -C "$up" add -A; as_owner git -C "$up" -c user.name=t -c user.email=t@t commit -qm "$1"; }
+as_owner git init -q "$up"
+as_owner tee "$up/index.php" <<< '<?php echo "version one";' > /dev/null
+commit one
+as_owner git clone -q "$up" /var/www/dep.test
+# Another person with sudo must not become the owner.
+id other > /dev/null 2>&1 || useradd -m other
+SUDO_USER=other sm new dep.test --link /var/www/dep.test --no-db --no-ssl
+page http://dep.test "version one"
+as_owner tee "$up/index.php" <<< '<?php echo "version two";' > /dev/null
+commit two
+SUDO_USER=other sm deploy dep.test
+page http://dep.test "version two"
+[ "$(stat -c %U /var/www/dep.test/index.php)" = "$owner" ]
+as_owner tee "$up/index.php" <<< '<?php echo "version three";' > /dev/null
+as_owner tee "$up/composer.json" <<< 'not json' > /dev/null
+commit three
+if sm deploy dep.test; then echo "A broken deploy was reported as a success"; exit 1; fi
+page http://dep.test "version two"
+
+# ----- names, and what restore brings back
+if sm new b.test --empty --alias dep.test --no-db --no-ssl; then echo "A name in use was accepted"; exit 1; fi
+sm new names.test --empty --alias www.names.test --no-db --ssl
+sm backup names.test
+sm restore "$(ls /var/backups/sites/names.test_*.tar.gz)" --as names.test
+page https://www.names.test "It works"
+sm delete names.test --files
+sm restore "$(ls /var/backups/sites/names.test_*.tar.gz)" --as names.test
+page http://www.names.test "It works"
+[ "$(code https://www.names.test)" != 200 ]
 
 sm list
 sm doctor
