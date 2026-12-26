@@ -87,7 +87,12 @@ restore_database() {
     valid_db_name "$name" || { err "Cannot restore the database: no usable name"; return 1; }
     db_connect || return 1
     if [ -n "$(db_sql "SELECT 1 FROM information_schema.tables WHERE table_schema = '$name' LIMIT 1")" ]; then
-        confirm_typed "Database $name already has tables; they will be overwritten." "$name" || return 1
+        if [ -n "$B_site" ]; then
+            confirm_typed "Database $name already has tables; they will be overwritten." "$name" || return 1
+        elif ! confirm_old_backup "$name"; then
+            warn "$S_path/.env still names database $name. If this is a copy of another site, change that before using it"
+            return 1
+        fi
     fi
     user=$(env_get "$S_path/.env" DB_USERNAME); pass=$(env_get "$S_path/.env" DB_PASSWORD)
     if [ -n "$user" ] && [ "$user" != root ] && [ -n "$pass" ]; then
@@ -99,6 +104,17 @@ restore_database() {
     task "Restore database $name" import_database "$name" "$B_sql"
 }
 import_database() { "$(db_tool client)" "$1" < "$2"; }
+
+# Version 3 backups do not say which site they came from, so this may be the
+# database of another, live site. --yes is not enough.
+confirm_old_backup() {
+    if [ ! -t 0 ]; then
+        err "Database $1 already has tables, and this version 3 backup does not say which site it belongs to"
+        hint "To overwrite them, run this in a terminal and type the name; --yes is not enough here." >&2
+        return 1
+    fi
+    YES=false confirm_typed "Database $1 already has tables and may belong to another site; they will be overwritten." "$1"
+}
 
 # Until a copy has its own database it must have none: its .env, and Laravel's
 # cached copy of it, still hold the login of the original's.

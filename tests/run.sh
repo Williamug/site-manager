@@ -213,6 +213,9 @@ t "a renamed backup file still restores its own site" renamed_file
 v3() { fresh; laravel "$T/x/shop_1_temp/shop"; rm -rf "$T/x/shop_1_temp/shop/vendor"; echo '-- v3' > "$T/x/shop_1_temp/db_dump.sql"
     tar -czf "$T/shop_1.tar.gz" -C "$T/x" shop_1_temp; cmd_restore "$T/shop_1.tar.gz" --as s.test && grep -q 'import shop -- v3' "$T/calls" && [ -f "$T/www/s.test/artisan" ]; }
 t "version 3 backups restore, database included" v3
+v3_live() { db_sql() { case "$1" in *information_schema*) echo 1 ;; esac; }; YES=true; v3 && return 1
+    no grep -q import "$T/calls" && [ -f "$T/www/s.test/artisan" ]; }
+t "a version 3 backup never overwrites a database with only --yes" v3_live
 bk_keep() { bk || return 1; local i; for i in 1 2 3; do touch -t "20200${i}010000" "$T/backups/shop.test_2020010${i}_000000.tar.gz"; done
     load_site shop.test; sleep 1; backup_one "$T/backups" 2; ls "$T/backups"; [ "$(ls "$T/backups" | wc -l)" -eq 2 ] && [ -e "$F" ]; }
 t "--keep removes only older backups" bk_keep
