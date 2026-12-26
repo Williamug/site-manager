@@ -66,6 +66,8 @@ sudo site-manager doctor
 `sudo site-manager` on its own opens a menu with the same actions.
 Add `--dry-run` to any command to see what it would change.
 
+A site belongs to the user who owns its folder, whichever administrator runs `sudo`.
+
 | To do this | Use |
 |---|---|
 | Add a site | `new` from Laravel, Git, a folder or nothing |

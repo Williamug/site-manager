@@ -97,6 +97,7 @@ sudo site-manager restore /var/backups/sites/example.com_20261217_030000.tar.gz 
 1. On the old server: `sudo site-manager backup example.com`
 2. Copy the file it names to the new server, for example with `scp`.
 3. On the new server, after `setup`: `sudo site-manager restore <file>`
+   If you have your own Nginx rules, also copy `/etc/nginx/site-manager/example.com/`.
 4. Point the domain's DNS at the new server.
 5. When the DNS has changed: `sudo site-manager ssl example.com`
 6. If it uses queues: `sudo site-manager worker example.com on`
@@ -118,4 +119,4 @@ sudo site-manager php install 8.3
 sudo site-manager php example.com 8.3
 ```
 
-Other sites keep their version.
+Other sites keep their version. If the site's packages do not support that version, nothing is changed: update them first.

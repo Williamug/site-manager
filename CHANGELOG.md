@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-12-27
+
+### Added
+- `new --migrate` runs migrations on a linked project's own database
+- `doctor` checks that queue workers are running, and that cron is running for sites that need it
+
+### Changed
+- `php` refuses a version that a site's Composer packages do not support, and goes back if the site stops working
+- A site keeps the owner of its folder whoever runs `sudo`. New sites belong to the owner that `setup` records
+- `new --link` does not run migrations on the project's own database unless you agree or use `--migrate`; `--yes` is not enough. It also says that it will change permissions
+- `new --link` keeps the database settings in a project's `.env` unless you agree or use `--db`. With `--yes` it used to replace them with a new database
+- `restore` brings back aliases, and HTTPS if the certificate is still on the server. Restoring over a site keeps its present aliases and HTTPS
+- `doctor` asks for Node.js only when a site needs it
+
+### Fixed
+- A name already used by another site was accepted, so one of the two sites did not open
+- `--dry-run remote` was refused, and `remote ... --dry-run` installed the program on the server
 ## [4.0.1] - 2026-12-27
 
 Safety fixes. After updating, run `sudo site-manager doctor`: it names the sites whose permissions need repair.
