@@ -31,7 +31,7 @@ list_sites() {
 S_KEYS="path public type php ssl cert key aliases db db_user worker"
 reset_site() {
     S_DOMAIN=$1 S_path='' S_public='' S_type=php S_php='' S_ssl=none S_cert='' S_key=''
-    S_aliases='' S_db='' S_db_user='' S_worker=off
+    S_aliases='' S_db='' S_db_user='' S_worker=off S_OWNER=''
 }
 load_site() {
     local key value
@@ -40,12 +40,14 @@ load_site() {
     if [ ! -f "$SITES_DIR/$1" ]; then
         [ -f "$NGINX_DIR/sites-available/$1" ] || die "No site called $1 (see: site-manager list)"
         read_vhost "$1"
+        S_OWNER=$(folder_owner "$S_path")
         return
     fi
     for key in $S_KEYS; do
         value=$(kv_get "$SITES_DIR/$1" "$key")
         [ -n "$value" ] && printf -v "S_$key" '%s' "$value"
     done
+    S_OWNER=$(folder_owner "$S_path")
     return 0
 }
 save_site() {

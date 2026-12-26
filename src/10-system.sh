@@ -26,13 +26,26 @@ systemd_graphical() { [ "$(systemctl get-default 2>/dev/null)" = graphical.targe
 env_mode() { local e; e=$(conf environment); echo "${e:-$(guess_env)}"; }
 is_server() { [ "$(env_mode)" = server ]; }
 
-# The normal user who owns site files and runs composer, npm and git.
+# The normal user who owns site files and runs composer, npm and git. A site
+# keeps the owner of its folder (S_OWNER), so it does not matter who runs sudo.
+S_OWNER=''
 owner_user() {
     local u
-    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then echo "$SUDO_USER"; return; fi
+    if [ -n "$S_OWNER" ]; then echo "$S_OWNER"; return; fi
     u=$(conf site_user)
     if [ -n "$u" ] && id "$u" >/dev/null 2>&1; then echo "$u"; return; fi
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then echo "$SUDO_USER"; return; fi
     id -un
+}
+# The owner of a folder, if that is a person's account and not root or a service.
+folder_owner() {
+    local u id
+    [ -d "$1" ] || return 0
+    # shellcheck disable=SC2012  # only the owner is read
+    u=$(ls -ldL "$1" | awk '{print $3}')
+    [[ "$u" =~ ^[0-9]+$ ]] && return 0
+    id=$(id -u "$u" 2>/dev/null) || return 0
+    if [ "$id" -ge 1000 ] && [ "$id" -lt 65534 ]; then echo "$u"; fi
 }
 user_home() { getent passwd "$1" 2>/dev/null | cut -d: -f6; }
 

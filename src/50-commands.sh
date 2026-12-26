@@ -163,7 +163,7 @@ cmd_new() {
         die "PHP $S_php is not installed. Add it with: sudo site-manager php install $S_php"
     fi
     if [ "$source" = link ]; then
-        S_path=$value
+        S_path=$value S_OWNER=$(folder_owner "$value")
         unsafe_folder "$S_path" && die "Refusing to use a system or home folder as a site: $S_path"
     else
         folder=${folder:-$domain}
@@ -355,6 +355,7 @@ cmd_permissions() {
     if [ -d "${1:-}" ]; then
         local dir
         dir=$(cd "$1" && pwd -P)
+        S_OWNER=$(folder_owner "$dir")
         unsafe_folder "$dir" && die "Refusing to change a system or home folder: $dir"
         task "Fix permissions in $dir" fix_permissions "$dir"; return
     fi

@@ -196,6 +196,7 @@ cmd_restore() {
     S_path="$WEB_ROOT/$domain"
     if site_exists "$domain"; then
         S_path=$( load_site "$domain"; echo "$S_path" )
+        S_OWNER=$(folder_owner "$S_path")
         S_worker=$( load_site "$domain"; echo "$S_worker" )
     fi
     # A copy under another name must not take over the original's database.

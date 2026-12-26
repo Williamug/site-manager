@@ -227,13 +227,26 @@ systemd_graphical() { [ "$(systemctl get-default 2>/dev/null)" = graphical.targe
 env_mode() { local e; e=$(conf environment); echo "${e:-$(guess_env)}"; }
 is_server() { [ "$(env_mode)" = server ]; }
 
-# The normal user who owns site files and runs composer, npm and git.
+# The normal user who owns site files and runs composer, npm and git. A site
+# keeps the owner of its folder (S_OWNER), so it does not matter who runs sudo.
+S_OWNER=''
 owner_user() {
     local u
-    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then echo "$SUDO_USER"; return; fi
+    if [ -n "$S_OWNER" ]; then echo "$S_OWNER"; return; fi
     u=$(conf site_user)
     if [ -n "$u" ] && id "$u" >/dev/null 2>&1; then echo "$u"; return; fi
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then echo "$SUDO_USER"; return; fi
     id -un
+}
+# The owner of a folder, if that is a person's account and not root or a service.
+folder_owner() {
+    local u id
+    [ -d "$1" ] || return 0
+    # shellcheck disable=SC2012  # only the owner is read
+    u=$(ls -ldL "$1" | awk '{print $3}')
+    [[ "$u" =~ ^[0-9]+$ ]] && return 0
+    id=$(id -u "$u" 2>/dev/null) || return 0
+    if [ "$id" -ge 1000 ] && [ "$id" -lt 65534 ]; then echo "$u"; fi
 }
 user_home() { getent passwd "$1" 2>/dev/null | cut -d: -f6; }
 
@@ -581,6 +594,8 @@ cmd_setup() {
             user=$REPLY
         fi
     fi
+    # Recorded, so that sites have one owner whoever runs sudo later.
+    if [ -z "$user" ] && [ "$(owner_user)" != root ]; then user=$(owner_user); fi
 
     if [ -z "$php" ]; then
         for v in $(php_available); do options+=("$v|PHP $v"); done
@@ -673,7 +688,7 @@ list_sites() {
 S_KEYS="path public type php ssl cert key aliases db db_user worker"
 reset_site() {
     S_DOMAIN=$1 S_path='' S_public='' S_type=php S_php='' S_ssl=none S_cert='' S_key=''
-    S_aliases='' S_db='' S_db_user='' S_worker=off
+    S_aliases='' S_db='' S_db_user='' S_worker=off S_OWNER=''
 }
 load_site() {
     local key value
@@ -682,12 +697,14 @@ load_site() {
     if [ ! -f "$SITES_DIR/$1" ]; then
         [ -f "$NGINX_DIR/sites-available/$1" ] || die "No site called $1 (see: site-manager list)"
         read_vhost "$1"
+        S_OWNER=$(folder_owner "$S_path")
         return
     fi
     for key in $S_KEYS; do
         value=$(kv_get "$SITES_DIR/$1" "$key")
         [ -n "$value" ] && printf -v "S_$key" '%s' "$value"
     done
+    S_OWNER=$(folder_owner "$S_path")
     return 0
 }
 save_site() {
@@ -1287,7 +1304,7 @@ cmd_new() {
         die "PHP $S_php is not installed. Add it with: sudo site-manager php install $S_php"
     fi
     if [ "$source" = link ]; then
-        S_path=$value
+        S_path=$value S_OWNER=$(folder_owner "$value")
         unsafe_folder "$S_path" && die "Refusing to use a system or home folder as a site: $S_path"
     else
         folder=${folder:-$domain}
@@ -1479,6 +1496,7 @@ cmd_permissions() {
     if [ -d "${1:-}" ]; then
         local dir
         dir=$(cd "$1" && pwd -P)
+        S_OWNER=$(folder_owner "$dir")
         unsafe_folder "$dir" && die "Refusing to change a system or home folder: $dir"
         task "Fix permissions in $dir" fix_permissions "$dir"; return
     fi
@@ -1778,6 +1796,7 @@ cmd_restore() {
     S_path="$WEB_ROOT/$domain"
     if site_exists "$domain"; then
         S_path=$( load_site "$domain"; echo "$S_path" )
+        S_OWNER=$(folder_owner "$S_path")
         S_worker=$( load_site "$domain"; echo "$S_worker" )
     fi
     # A copy under another name must not take over the original's database.

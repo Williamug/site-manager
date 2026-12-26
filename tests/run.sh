@@ -157,6 +157,24 @@ t "sites from version 3 are understood" old_site
 old_files() { fresh; touch "$T/nginx/sites-available/"{a.test,a.test.backup.20250101_000000,default}; [ "$(list_sites)" = a.test ]; }
 t "old nginx backup files are not listed as sites" old_files
 
+owners() { # accounts: root 0, www-data 33, deploy 1000, alice 1001
+    id() { case "$*" in *root) echo 0 ;; *www-data) echo 33 ;; *deploy) echo 1000 ;; *alice) echo 1001 ;; -un) echo root ;; *) return 1 ;; esac; }
+    ls() { if [ "$1" = -ldL ]; then echo "drwxr-xr-x 2 $FOLDER www-data 64 Jan 1 00:00 x"; else command ls "$@"; fi; }
+    fresh; conf_set site_user deploy
+    reset_site a.test; S_path="$T/www"; save_site
+}
+owner_kept() {
+    owners; local case_ want
+    for case_ in alice:alice deploy:deploy root:deploy www-data:deploy 1234:deploy; do
+        FOLDER=${case_%:*} want=${case_#*:}; SUDO_USER=bob; load_site a.test
+        [ "$(owner_user)" = "$want" ] || { echo "folder of $FOLDER: got $(owner_user), want $want"; return 1; }
+    done
+}
+t "a site keeps its owner whoever runs sudo" owner_kept
+owner_new() { owners; FOLDER=alice; SUDO_USER=bob; load_site a.test; reset_site new.test; [ "$(owner_user)" = deploy ] || return 1
+    rm "$T/etc/config"; [ "$(owner_user)" = bob ]; }
+t "new sites belong to the configured owner" owner_new
+
 # ----- deleting -----
 del() { fresh; empty_site a.test; YES=true; cmd_delete a.test "$@"; }
 del_keep() { del && [ -d "$T/www/a.test" ] && no site_exists a.test; }
@@ -315,6 +333,11 @@ setup_with() { # setup_with FAILING_FUNCTION
 }
 setup_db() { setup_with install_database && grep -q install_node "$T/calls" && grep -q '✗ Database (mysql)$' "$T/setup" && [ "$(conf php_version)" = 8.4 ]; }
 t "a failed database does not stop setup, and is reported" setup_db
+setup_owner() {
+    setup_with nothing_fails; rm -f "$T/etc/config"; id() { case "$1" in -u) echo 1001 ;; *) echo x ;; esac; }; SUDO_USER=alice
+    cmd_setup --env server --php 8.4 --db none --node none --no-firewall && [ "$(conf site_user)" = alice ]
+}
+t "setup records who owns the sites" setup_owner
 setup_php() { setup_with install_php && grep -q '✗ PHP 8.4$' "$T/setup" && [ -z "$(conf php_version)" ]; }
 t "a PHP version that failed is not made the default" setup_php
 db_cleanup() {

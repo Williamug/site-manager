@@ -237,6 +237,8 @@ cmd_setup() {
             user=$REPLY
         fi
     fi
+    # Recorded, so that sites have one owner whoever runs sudo later.
+    if [ -z "$user" ] && [ "$(owner_user)" != root ]; then user=$(owner_user); fi
 
     if [ -z "$php" ]; then
         for v in $(php_available); do options+=("$v|PHP $v"); done
