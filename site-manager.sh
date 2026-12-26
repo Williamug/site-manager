@@ -1936,6 +1936,14 @@ open_folders() { # can other users enter Laravel's private folders?
     return 1
 }
 
+node_needed() { # does any site have front-end assets to build?
+    local name
+    for name in $(list_sites); do
+        if ( load_site "$name"; [ -f "$S_path/package.json" ] ) 2>/dev/null; then return 0; fi
+    done
+    return 1
+}
+
 cmd_doctor() {
     local v name days code used mode
     title "System"
@@ -1947,8 +1955,10 @@ cmd_doctor() {
     check_tool Nginx nginx nginx -v
     check_tool PHP php php -v
     check_tool Composer composer env COMPOSER_ALLOW_SUPERUSER=1 composer --version --no-ansi
-    check_tool Node.js node node -v
-    check_tool npm npm npm -v
+    if have node || node_needed; then
+        check_tool Node.js node node -v
+        check_tool npm npm npm -v
+    else say "Node.js is not installed, and no site needs it"; fi
     if name=$(db_server); then ok "Database: $("$name" --version 2>/dev/null | sed 's/.*Ver *//' | cut -d' ' -f1)"
     else warn "No database server (fine if you use SQLite or a remote one)"; fi
 
@@ -1982,6 +1992,10 @@ cmd_doctor() {
             runuser -u www-data -- test -w "$S_path/storage/logs" 2>/dev/null ||
                 problem "Laravel cannot write to storage" "sudo site-manager permissions $name"
         fi
+        if [ "$S_worker" = on ]; then
+            svc_active "$(worker_unit)" || problem "The queue worker is not running" "sudo site-manager worker $name on"
+            svc_active cron || problem "Scheduled jobs do not run, because cron is stopped" "sudo systemctl enable --now cron"
+        fi
         mode=$(stat -c %a "$S_path/.env" 2>/dev/null)
         case "$mode" in *[4567]) problem "Any user on this machine can read .env" "sudo site-manager permissions $name" ;; esac
         if [ "$S_type" = laravel ] && open_folders; then
@@ -2009,7 +2023,7 @@ cmd_doctor() {
 # remote: run site-manager on a server over SSH, from Linux, macOS or WSL
 # ---------------------------------------------------------------------------
 cmd_remote() {
-    local opts=() host="" args="" arg tmp file rc tty=-T
+    local opts=() host="" args="" arg tmp file rc tty=-T start="\$S install -m 755 \$f $BIN_PATH && \$S $BIN_PATH"
     while [ $# -gt 0 ]; do
         case "$1" in
             -p | -i) [ $# -ge 2 ] || die "$1 needs a value"; opts+=("$1" "$2"); shift 2 ;;
@@ -2020,7 +2034,11 @@ cmd_remote() {
     [[ "$host" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]] || die "Usage: site-manager remote [-p port] [-i key] user@host [command...]"
     shift
     have ssh || die "ssh is not installed"
-    for arg in "$@"; do args="$args $(printf '%q' "$arg")"; done
+    for arg in "$@"; do
+        args="$args $(printf '%q' "$arg")"
+        # A dry run must not install anything there either.
+        [ "$arg" = --dry-run ] && start="\$S bash \$f"
+    done
     if [ "$DRY" = true ]; then say "+ copy this program to $host and run: site-manager$args"; return; fi
 
     tmp=$(mktemp -d "/tmp/sm.XXXXXX") || return 1   # short path: sockets have a length limit
@@ -2033,7 +2051,7 @@ cmd_remote() {
     [[ "$file" =~ ^/[A-Za-z0-9/._-]+$ ]] || die "Unexpected answer from $host"
     ok "Copied site-manager $VERSION to $host"
     [ -t 0 ] && tty=-t
-    ssh "$tty" "${opts[@]}" "$host" "S=; [ \"\$(id -u)\" = 0 ] || S=sudo; \$S install -m 755 $file $BIN_PATH; r=\$?; rm -f $file; [ \$r = 0 ] && \$S $BIN_PATH$args"
+    ssh "$tty" "${opts[@]}" "$host" "f=$file; trap 'rm -f $file' EXIT; S=; [ \"\$(id -u)\" = 0 ] || S=sudo; $start$args"
     rc=$?
     ssh "${opts[@]}" -O exit "$host" 2>/dev/null
     return "$rc"
@@ -2138,8 +2156,16 @@ need_root() {
 main() {
     local args=() arg cmd original=("$@")
     SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+    while true; do   # options before the command
+        case "${1:-}" in -y | --yes) YES=true ;; --dry-run) DRY=true ;; *) break ;; esac
+        shift
+    done
     # Options after `remote` belong to the other server.
-    if [ "${1:-}" = remote ]; then shift; cmd_remote "$@"; return; fi
+    if [ "${1:-}" = remote ]; then
+        shift
+        [ "$YES" = true ] && [ $# -gt 0 ] && set -- "$@" --yes
+        cmd_remote "$@"; return
+    fi
     for arg in "$@"; do
         case "$arg" in
             -y | --yes) YES=true ;;

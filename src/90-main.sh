@@ -84,8 +84,16 @@ need_root() {
 main() {
     local args=() arg cmd original=("$@")
     SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+    while true; do   # options before the command
+        case "${1:-}" in -y | --yes) YES=true ;; --dry-run) DRY=true ;; *) break ;; esac
+        shift
+    done
     # Options after `remote` belong to the other server.
-    if [ "${1:-}" = remote ]; then shift; cmd_remote "$@"; return; fi
+    if [ "${1:-}" = remote ]; then
+        shift
+        [ "$YES" = true ] && [ $# -gt 0 ] && set -- "$@" --yes
+        cmd_remote "$@"; return
+    fi
     for arg in "$@"; do
         case "$arg" in
             -y | --yes) YES=true ;;

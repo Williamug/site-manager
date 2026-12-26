@@ -422,6 +422,25 @@ remote_run() {
     cmd_remote -p 2222 root@192.0.2.1 new "a b" --yes && cmp "$T/sent" site-manager.sh && grep -qF 'site-manager new a\ b --yes' "$T/ran"
 }
 t "remote copies itself and passes arguments on" remote_run
+remote_dry() {
+    ssh() { local last="${!#}"; echo "ssh" >> "$T/sshs"; case "$last" in *mktemp*) cat > /dev/null; echo /tmp/x ;; *) echo "$last" >> "$T/ran" ;; esac; }
+    rm -f "$T/ran" "$T/sshs"; main --dry-run remote root@192.0.2.1 list && [ ! -e "$T/sshs" ] || return 1
+    DRY=false; main remote root@192.0.2.1 new a.test --dry-run && cat "$T/ran" && no grep -q 'install ' "$T/ran" && grep -q 'bash $f new a.test --dry-run' "$T/ran" || return 1
+    rm "$T/ran"; main --yes remote root@192.0.2.1 setup && grep -q 'site-manager setup --yes' "$T/ran"
+}
+t "a remote dry run installs nothing" remote_dry
+doctor_out() { cmd_doctor > "$T/x" 2>&1; cat "$T/x"; }
+doctor_node() {
+    fresh; empty_site a.test; have() { [ "$1" != node ] && [ "$1" != npm ] && command -v "$1" > /dev/null; }
+    doctor_out; no grep -q 'Node.js is not installed$' "$T/x" || return 1
+    echo '{}' > "$T/www/a.test/package.json"; doctor_out; grep -q 'Node.js is not installed$' "$T/x"
+}
+t "doctor asks for Node.js only when a site needs it" doctor_node
+doctor_cron() {
+    fresh; empty_site a.test; svc_active() { [ "$1" != cron ]; }; doctor_out; no grep -q 'cron is stopped' "$T/x" || return 1
+    load_site a.test; S_worker=on; save_site; doctor_out; grep -q 'cron is stopped' "$T/x" && no grep -q 'worker is not running' "$T/x"
+}
+t "doctor notices that cron is stopped" doctor_cron
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

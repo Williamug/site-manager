@@ -2,7 +2,7 @@
 # remote: run site-manager on a server over SSH, from Linux, macOS or WSL
 # ---------------------------------------------------------------------------
 cmd_remote() {
-    local opts=() host="" args="" arg tmp file rc tty=-T
+    local opts=() host="" args="" arg tmp file rc tty=-T start="\$S install -m 755 \$f $BIN_PATH && \$S $BIN_PATH"
     while [ $# -gt 0 ]; do
         case "$1" in
             -p | -i) [ $# -ge 2 ] || die "$1 needs a value"; opts+=("$1" "$2"); shift 2 ;;
@@ -13,7 +13,11 @@ cmd_remote() {
     [[ "$host" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]] || die "Usage: site-manager remote [-p port] [-i key] user@host [command...]"
     shift
     have ssh || die "ssh is not installed"
-    for arg in "$@"; do args="$args $(printf '%q' "$arg")"; done
+    for arg in "$@"; do
+        args="$args $(printf '%q' "$arg")"
+        # A dry run must not install anything there either.
+        [ "$arg" = --dry-run ] && start="\$S bash \$f"
+    done
     if [ "$DRY" = true ]; then say "+ copy this program to $host and run: site-manager$args"; return; fi
 
     tmp=$(mktemp -d "/tmp/sm.XXXXXX") || return 1   # short path: sockets have a length limit
@@ -26,7 +30,7 @@ cmd_remote() {
     [[ "$file" =~ ^/[A-Za-z0-9/._-]+$ ]] || die "Unexpected answer from $host"
     ok "Copied site-manager $VERSION to $host"
     [ -t 0 ] && tty=-t
-    ssh "$tty" "${opts[@]}" "$host" "S=; [ \"\$(id -u)\" = 0 ] || S=sudo; \$S install -m 755 $file $BIN_PATH; r=\$?; rm -f $file; [ \$r = 0 ] && \$S $BIN_PATH$args"
+    ssh "$tty" "${opts[@]}" "$host" "f=$file; trap 'rm -f $file' EXIT; S=; [ \"\$(id -u)\" = 0 ] || S=sudo; $start$args"
     rc=$?
     ssh "${opts[@]}" -O exit "$host" 2>/dev/null
     return "$rc"
