@@ -76,8 +76,7 @@ cmd_doctor() {
             elif [ "$days" -lt 14 ]; then problem "Certificate has $days days left" "sudo site-manager ssl renew $name"
             else ok "Certificate has $days days left"; fi
         fi
-        code=$(curl -ks -o /dev/null -m 10 -w '%{http_code}' --resolve "$name:80:127.0.0.1" --resolve "$name:443:127.0.0.1" \
-            "$([ "$S_ssl" = none ] && echo http || echo https)://$name/")
+        code=$(site_status)
         case "$code" in
             2* | 3* | 401 | 403 | 404) ok "Answers with HTTP $code" ;;
             *) problem "Answers with HTTP $code" "sudo site-manager logs $name" ;;

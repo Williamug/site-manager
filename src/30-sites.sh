@@ -216,6 +216,12 @@ apply_site() {
     return 1
 }
 
+# The HTTP code this server gives for the loaded site's front page.
+site_status() {
+    curl -ks -o /dev/null -m 10 -w '%{http_code}' --resolve "$S_DOMAIN:80:127.0.0.1" --resolve "$S_DOMAIN:443:127.0.0.1" \
+        "$([ "$S_ssl" = none ] && echo http || echo https)://$S_DOMAIN/"
+}
+
 # ----- /etc/hosts (exact names only) ----------------------------------------
 hosts_has() { awk -v d="$1" '/^[ \t]*#/ {next} {for (i = 2; i <= NF; i++) if ($i == d) f = 1} END {exit !f}' "$HOSTS_FILE"; }
 hosts_add() {

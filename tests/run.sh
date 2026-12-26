@@ -98,6 +98,28 @@ t "an existing folder is never overwritten" keeps
 linked() { fresh; laravel "$T/code/shop"; cmd_new shop.com --link "$T/code/shop" --php 8.3 --no-ssl --no-db && load_site shop.com &&
     [ "$S_type/$S_public/$S_php" = laravel/public/8.3 ] && vhost shop.com | grep -q 'php8.3-fpm.sock' && grep -q 'APP_URL=http://shop.com' "$T/code/shop/.env"; }
 t "linking a Laravel project detects it" linked
+php_site() { fresh; laravel "$T/www/l"; mkdir -p "$T/www/l/vendor/composer"; echo '{}' > "$T/www/l/vendor/composer/installed.json"
+    cmd_new l.test --link "$T/www/l" --php 8.4 --no-ssl --no-db > /dev/null; composer() { :; }; }
+php_refused() {
+    php_site
+    check() { [ "$1" = 8.4 ] && return; echo "ext-dom 1 success"; echo "php   8.3.1   x/y requires php (>=8.4)   failed   "; return 1; }
+    php8.3() { check 8.3; }; php8.4() { check 8.4; }
+    ( cmd_php l.test 8.3 ) > "$T/x" 2>&1 && return 1
+    cat "$T/x"; grep -q 'php 8.3.1 x/y requires' "$T/x" && no grep -q ext-dom "$T/x" && vhost l.test | grep -q php8.4-fpm || return 1
+    # already broken on the present version: allowed
+    check() { echo "php 8 x failed"; return 1; }
+    cmd_php l.test 8.3 && vhost l.test | grep -q php8.3-fpm
+}
+t "a PHP version the packages do not support is refused" php_refused
+php_undone() {
+    php_site; php_supported() { return 0; }
+    site_status() { case "$S_php" in 8.3) echo 500 ;; *) echo 200 ;; esac; }
+    cmd_php l.test 8.3 && return 1
+    vhost l.test | grep -q php8.4-fpm && load_site l.test && [ "$S_php" = 8.4 ]
+}
+t "a PHP version that breaks the site is undone" php_undone
+php_changed() { php_site; php_supported() { return 0; }; site_status() { echo 200; }; cmd_php l.test 8.3 && load_site l.test && [ "$S_php" = 8.3 ]; }
+t "a PHP version that works is kept" php_changed
 rollback() {
     local was
     fresh; empty_site a.test; was=$(vhost a.test); load_site a.test; S_php=8.3; NGINX_OK=1

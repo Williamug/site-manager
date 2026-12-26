@@ -294,8 +294,21 @@ cmd_delete() {
     ok "$S_DOMAIN removed"
 }
 
+# Can the installed Composer packages run on this PHP version? Prints what is in
+# the way. Unknown (no packages, or Composer itself failed) counts as yes.
+php_supported() { # php_supported VERSION
+    local composer out args=(check-platform-reqs --no-interaction --no-ansi)
+    [ -f "$S_path/vendor/composer/installed.json" ] && have "php$1" && composer=$(command -v composer) || return 0
+    is_server && args+=(--no-dev)
+    out=$(DRY=false as_user "$S_path" "php$1" "$composer" "${args[@]}" 2>/dev/null) && return 0
+    out=$(printf '%s\n' "$out" | grep -E '(failed|missing)[[:space:]]*$' | tr -s ' ')
+    [ -n "$out" ] || return 0
+    printf '%s\n' "$out"
+    return 1
+}
+
 cmd_php() {
-    local v
+    local v old why before after
     if [ "${1:-}" = install ]; then
         v=${2:-}
         [[ "$v" =~ ^[0-9]+\.[0-9]+$ ]] || die "Usage: site-manager php install 8.4"
@@ -313,8 +326,28 @@ cmd_php() {
         choose "PHP version for $S_DOMAIN (now $S_php)" 1 "${options[@]}"; v=$REPLY
     fi
     [ "$DRY" = true ] || php_installed | grep -qx "$v" || die "PHP $v is not installed. Run: sudo site-manager php install $v"
+    old=$S_php
+    if [ "$v" != "$old" ] && ! why=$(php_supported "$v"); then
+        warn "Packages of $S_DOMAIN do not support PHP $v:"
+        printf '%s\n' "$why" | sed 's/^/    /' >&2
+        # If they do not support the present version either, this cannot make it worse.
+        if php_supported "$old" > /dev/null; then die "Nothing was changed; $S_DOMAIN stays on PHP $old"; fi
+    fi
+    before=$(site_status)
     S_php=$v
-    apply_site && ok "$S_DOMAIN now uses PHP $v"
+    apply_site || return 1
+    if [ "$DRY" = false ] && [ "$v" != "$old" ]; then
+        after=$(site_status)
+        case "$before/$after" in
+            [234]*/5* | [234]*/000)
+                err "$S_DOMAIN answers with HTTP $after on PHP $v; going back to PHP $old"
+                S_php=$old
+                apply_site || err "Could not go back; run: sudo site-manager php $S_DOMAIN $old"
+                hint "See why with: sudo site-manager logs $S_DOMAIN" >&2
+                return 1 ;;
+        esac
+    fi
+    ok "$S_DOMAIN now uses PHP $v"
     if [ "$S_worker" = on ]; then worker_on; fi
 }
 
