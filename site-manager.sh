@@ -1332,10 +1332,15 @@ cmd_list() {
 
 # Folders that must never be treated as a site or deleted.
 unsafe_folder() {
-    local real home
+    local real home root
     real=$(cd "$1" 2>/dev/null && pwd -P) || return 0
     case "$WEB_ROOT/" in "$real"/*) return 0 ;; esac
-    [ "$real" = "$(cd "$WEB_ROOT" 2>/dev/null && pwd -P)" ] && return 0
+    root=$(cd "$WEB_ROOT" 2>/dev/null && pwd -P) || root=$WEB_ROOT
+    [ "$real" = "$root" ] && return 0
+    case "$real" in
+        "$root"/*) ;;   # a web root such as /usr/share/nginx/html is still usable
+        /usr/* | /var/lib* | /var/log* | /var/cache* | /var/spool* | /var/mail* | /var/backups* | /var/tmp*) return 0 ;;
+    esac
     case "$real" in / | /bin* | /boot* | /dev* | /etc* | /lib* | /proc* | /root | /run* | /sbin* | /sys* | /usr | /var | /opt | /srv | /home | /mnt | /media | /tmp) return 0 ;; esac
     while IFS=: read -r _ _ _ _ _ home _; do
         [ -n "$home" ] && [ "$home" != / ] && [ "$real" = "${home%/}" ] && return 0

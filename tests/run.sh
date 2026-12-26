@@ -138,6 +138,22 @@ del_unsure() { fresh; empty_site a.test; ( cmd_delete a.test --files ); [ -d "$T
 t "delete needs confirmation" del_unsure
 root_safe() { fresh; mkdir -p "$T/www/other"; reset_site bad.test; S_path="$T/www"; save_site; YES=true; cmd_delete bad.test --files; [ -d "$T/www/other" ]; }
 t "the whole web root can never be deleted" root_safe
+system_folders() {
+    local d; fresh
+    for d in / /etc /usr /usr/bin /usr/local /usr/share /bin /var/lib /var/log; do
+        # On macOS some of these are links into /private, which is not a Linux path.
+        case "$(cd "$d" 2>/dev/null && pwd -P)" in "" | /private/*) continue ;; esac
+        if ! unsafe_folder "$d"; then echo "allowed: $d"; return 1; fi
+    done
+    ln -s /usr/bin "$T/www/link"
+    if ! unsafe_folder "$T/www/link"; then echo "allowed a link to /usr/bin"; return 1; fi
+    ( fix_permissions() { :; }; cmd_permissions /usr/bin ) && return 1
+    return 0
+}
+t "system folders are never treated as sites" system_folders
+project_folders() { fresh; mkdir -p "$T/code/app" "$T/www/a.test/public"; no unsafe_folder "$T/code/app" && no unsafe_folder "$T/www/a.test" &&
+    WEB_ROOT=/usr/share && no unsafe_folder /usr/share/man; }
+t "project folders, and sites in any web root, are allowed" project_folders
 shared() { fresh; empty_site a.test; cmd_new b.test --link "$T/www/a.test" --no-ssl --no-db; YES=true; cmd_delete a.test --files; [ -d "$T/www/a.test" ]; }
 t "a folder used by another site is kept" shared
 
