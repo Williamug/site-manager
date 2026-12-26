@@ -19,7 +19,7 @@ Sites
   new [domain]              Add a site, from one of:
       --laravel | --git URL | --copy DIR | --link DIR | --empty
       --php 8.4  --alias www.example.com  --folder NAME
-      --db | --no-db  --ssl | --no-ssl  --email you@example.com
+      --db | --no-db  --ssl | --no-ssl  --email you@example.com  --migrate
   list                      Show all sites
   deploy <domain>           Pull, build and migrate; goes back if it fails
   php <domain> [version]    Change a site's PHP version (php install 8.3 adds one)
@@ -84,8 +84,16 @@ need_root() {
 main() {
     local args=() arg cmd original=("$@")
     SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+    while true; do   # options before the command
+        case "${1:-}" in -y | --yes) YES=true ;; --dry-run) DRY=true ;; *) break ;; esac
+        shift
+    done
     # Options after `remote` belong to the other server.
-    if [ "${1:-}" = remote ]; then shift; cmd_remote "$@"; return; fi
+    if [ "${1:-}" = remote ]; then
+        shift
+        [ "$YES" = true ] && [ $# -gt 0 ] && set -- "$@" --yes
+        cmd_remote "$@"; return
+    fi
     for arg in "$@"; do
         case "$arg" in
             -y | --yes) YES=true ;;

@@ -20,6 +20,14 @@ open_folders() { # can other users enter Laravel's private folders?
     return 1
 }
 
+node_needed() { # does any site have front-end assets to build?
+    local name
+    for name in $(list_sites); do
+        if ( load_site "$name"; [ -f "$S_path/package.json" ] ) 2>/dev/null; then return 0; fi
+    done
+    return 1
+}
+
 cmd_doctor() {
     local v name days code used mode
     title "System"
@@ -31,8 +39,10 @@ cmd_doctor() {
     check_tool Nginx nginx nginx -v
     check_tool PHP php php -v
     check_tool Composer composer env COMPOSER_ALLOW_SUPERUSER=1 composer --version --no-ansi
-    check_tool Node.js node node -v
-    check_tool npm npm npm -v
+    if have node || node_needed; then
+        check_tool Node.js node node -v
+        check_tool npm npm npm -v
+    else say "Node.js is not installed, and no site needs it"; fi
     if name=$(db_server); then ok "Database: $("$name" --version 2>/dev/null | sed 's/.*Ver *//' | cut -d' ' -f1)"
     else warn "No database server (fine if you use SQLite or a remote one)"; fi
 
@@ -66,6 +76,10 @@ cmd_doctor() {
             runuser -u www-data -- test -w "$S_path/storage/logs" 2>/dev/null ||
                 problem "Laravel cannot write to storage" "sudo site-manager permissions $name"
         fi
+        if [ "$S_worker" = on ]; then
+            svc_active "$(worker_unit)" || problem "The queue worker is not running" "sudo site-manager worker $name on"
+            svc_active cron || problem "Scheduled jobs do not run, because cron is stopped" "sudo systemctl enable --now cron"
+        fi
         mode=$(stat -c %a "$S_path/.env" 2>/dev/null)
         case "$mode" in *[4567]) problem "Any user on this machine can read .env" "sudo site-manager permissions $name" ;; esac
         if [ "$S_type" = laravel ] && open_folders; then
@@ -76,8 +90,7 @@ cmd_doctor() {
             elif [ "$days" -lt 14 ]; then problem "Certificate has $days days left" "sudo site-manager ssl renew $name"
             else ok "Certificate has $days days left"; fi
         fi
-        code=$(curl -ks -o /dev/null -m 10 -w '%{http_code}' --resolve "$name:80:127.0.0.1" --resolve "$name:443:127.0.0.1" \
-            "$([ "$S_ssl" = none ] && echo http || echo https)://$name/")
+        code=$(site_status)
         case "$code" in
             2* | 3* | 401 | 403 | 404) ok "Answers with HTTP $code" ;;
             *) problem "Answers with HTTP $code" "sudo site-manager logs $name" ;;

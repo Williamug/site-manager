@@ -8,6 +8,20 @@ cert_days_left() {
     echo $((($(date -d "$end" +%s) - $(date +%s)) / 86400))
 }
 
+# Can nginx use this site's certificate files, for every name of the site?
+cert_usable() {
+    local name names
+    [ "$S_ssl" != none ] || return 1
+    # The paths can come from a backup, and end up in the nginx configuration.
+    [[ "$S_cert" =~ ^/[A-Za-z0-9._/-]+$ && "$S_key" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+    [ -f "$S_cert" ] && [ -f "$S_key" ] && openssl x509 -in "$S_cert" -noout -checkend 0 > /dev/null 2>&1 || return 1
+    [ "$(openssl x509 -in "$S_cert" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$S_key" -pubout 2>/dev/null)" ] || return 1
+    names=" $(openssl x509 -in "$S_cert" -noout -text | grep -o 'DNS:[^, ]*' | cut -c5- | tr '\n' ' ')"
+    for name in $S_DOMAIN $S_aliases; do
+        case "$names" in *" $name "* | *" *.${name#*.} "*) ;; *) return 1 ;; esac
+    done
+}
+
 # One local authority signs every local site, so it only has to be trusted once.
 ensure_local_ca() {
     [ -f "$SSL_DIR/ca.crt" ] && [ -f "$SSL_DIR/ca.key" ] && return 0

@@ -93,11 +93,56 @@ public_hosts() { fresh; empty_site shop.com && no hosts_has shop.com; }
 t "a public site is not put in hosts on a server" public_hosts
 bad_folder() { local f; fresh; for f in .. . a/b .x; do ( cmd_new a.test --empty --folder "$f" ) && return 1; done; return 0; }
 t "folders outside the web root are refused" bad_folder
+taken() {
+    fresh; cmd_new a.test --empty --alias www.a.test --no-ssl --no-db || return 1
+    ( cmd_new b.test --empty --alias a.test --no-ssl --no-db ) && return 1
+    ( cmd_new b.test --empty --alias www.a.test --no-ssl --no-db ) && return 1
+    ( cmd_new www.a.test --empty --no-ssl --no-db ) && return 1
+    [ ! -e "$T/www/b.test" ] && [ "$(list_sites)" = a.test ] || return 1
+    cmd_new b.test --empty --alias c.test --alias c.test --alias b.test --no-ssl --no-db && load_site b.test && [ "$S_aliases" = c.test ]
+}
+t "a name used by another site is refused" taken
 keeps() { fresh; mkdir -p "$T/www/a.test"; echo mine > "$T/www/a.test/index.php"; ( empty_site a.test ); [ "$(cat "$T/www/a.test/index.php")" = mine ]; }
 t "an existing folder is never overwritten" keeps
 linked() { fresh; laravel "$T/code/shop"; cmd_new shop.com --link "$T/code/shop" --php 8.3 --no-ssl --no-db && load_site shop.com &&
     [ "$S_type/$S_public/$S_php" = laravel/public/8.3 ] && vhost shop.com | grep -q 'php8.3-fpm.sock' && grep -q 'APP_URL=http://shop.com' "$T/code/shop/.env"; }
 t "linking a Laravel project detects it" linked
+link_migrate() {
+    artisan() { echo "artisan $*" >> "$T/calls"; }
+    fresh; laravel "$T/code/s"; YES=true; cmd_new s.test --link "$T/code/s" --no-ssl --no-db && no grep -q migrate "$T/calls" || return 1
+    fresh; laravel "$T/code/s"; cmd_new s.test --link "$T/code/s" --no-ssl --no-db --migrate && grep -q 'artisan migrate' "$T/calls" || return 1
+    fresh; laravel "$T/code/s"; cmd_new s.test --link "$T/code/s" --no-ssl --db && grep -q 'artisan migrate' "$T/calls" || return 1
+    fresh; composer() { laravel .; }; cmd_new s.test --laravel --no-ssl --no-db && grep -q 'artisan migrate' "$T/calls"
+}
+t "a linked project's own database is not migrated unasked" link_migrate
+link_env() {
+    fresh; laravel "$T/code/s"; cp "$T/code/s/.env" "$T/x"; YES=true; cmd_new s.test --link "$T/code/s" --no-ssl || return 1
+    grep -q '^DB_DATABASE=shop$' "$T/code/s/.env" && [ ! -s "$T/sql" ] || return 1
+    fresh; laravel "$T/code/s"; mv "$T/code/s/.env" "$T/code/s/.env.example"; cmd_new s.test --link "$T/code/s" --no-ssl && grep -q '^DB_DATABASE=s_test$' "$T/code/s/.env"
+}
+t "a linked project keeps its own database settings" link_env
+php_site() { fresh; laravel "$T/www/l"; mkdir -p "$T/www/l/vendor/composer"; echo '{}' > "$T/www/l/vendor/composer/installed.json"
+    cmd_new l.test --link "$T/www/l" --php 8.4 --no-ssl --no-db > /dev/null; composer() { :; }; }
+php_refused() {
+    php_site
+    check() { [ "$1" = 8.4 ] && return; echo "ext-dom 1 success"; echo "php   8.3.1   x/y requires php (>=8.4)   failed   "; return 1; }
+    php8.3() { check 8.3; }; php8.4() { check 8.4; }
+    ( cmd_php l.test 8.3 ) > "$T/x" 2>&1 && return 1
+    cat "$T/x"; grep -q 'php 8.3.1 x/y requires' "$T/x" && no grep -q ext-dom "$T/x" && vhost l.test | grep -q php8.4-fpm || return 1
+    # already broken on the present version: allowed
+    check() { echo "php 8 x failed"; return 1; }
+    cmd_php l.test 8.3 && vhost l.test | grep -q php8.3-fpm
+}
+t "a PHP version the packages do not support is refused" php_refused
+php_undone() {
+    php_site; php_supported() { return 0; }
+    site_status() { case "$S_php" in 8.3) echo 500 ;; *) echo 200 ;; esac; }
+    cmd_php l.test 8.3 && return 1
+    vhost l.test | grep -q php8.4-fpm && load_site l.test && [ "$S_php" = 8.4 ]
+}
+t "a PHP version that breaks the site is undone" php_undone
+php_changed() { php_site; php_supported() { return 0; }; site_status() { echo 200; }; cmd_php l.test 8.3 && load_site l.test && [ "$S_php" = 8.3 ]; }
+t "a PHP version that works is kept" php_changed
 rollback() {
     local was
     fresh; empty_site a.test; was=$(vhost a.test); load_site a.test; S_php=8.3; NGINX_OK=1
@@ -134,6 +179,24 @@ old_site() {
 t "sites from version 3 are understood" old_site
 old_files() { fresh; touch "$T/nginx/sites-available/"{a.test,a.test.backup.20250101_000000,default}; [ "$(list_sites)" = a.test ]; }
 t "old nginx backup files are not listed as sites" old_files
+
+owners() { # accounts: root 0, www-data 33, deploy 1000, alice 1001
+    id() { case "$*" in *root) echo 0 ;; *www-data) echo 33 ;; *deploy) echo 1000 ;; *alice) echo 1001 ;; -un) echo root ;; *) return 1 ;; esac; }
+    ls() { if [ "$1" = -ldL ]; then echo "drwxr-xr-x 2 $FOLDER www-data 64 Jan 1 00:00 x"; else command ls "$@"; fi; }
+    fresh; conf_set site_user deploy
+    reset_site a.test; S_path="$T/www"; save_site
+}
+owner_kept() {
+    owners; local case_ want
+    for case_ in alice:alice deploy:deploy root:deploy www-data:deploy 1234:deploy; do
+        FOLDER=${case_%:*} want=${case_#*:}; SUDO_USER=bob; load_site a.test
+        [ "$(owner_user)" = "$want" ] || { echo "folder of $FOLDER: got $(owner_user), want $want"; return 1; }
+    done
+}
+t "a site keeps its owner whoever runs sudo" owner_kept
+owner_new() { owners; FOLDER=alice; SUDO_USER=bob; load_site a.test; reset_site new.test; [ "$(owner_user)" = deploy ] || return 1
+    rm "$T/etc/config"; [ "$(owner_user)" = bob ]; }
+t "new sites belong to the configured owner" owner_new
 
 # ----- deleting -----
 del() { fresh; empty_site a.test; YES=true; cmd_delete a.test "$@"; }
@@ -174,7 +237,9 @@ ssl_removed() { ssl_local && cmd_ssl off a.test && no grep -q 443 "$T/nginx/site
 t "HTTPS can be turned off" ssl_removed
 live() {
     fresh; reset_site a.test; S_ssl=self S_cert="$T/ssl/a.test.crt"
-    acme_reachable() { return 0; }   # the old nginx already answers on port 80
+    CONFIG_ID=new; curl() { cat "$T/id"; }
+    echo old > "$T/id"; if S_ssl=none site_is_live; then echo "live with the old settings"; return 1; fi
+    echo new > "$T/id"
     timeout() { shift; "$@"; }
     openssl() { if [ "$1" = s_client ]; then cat "$T/served" 2>/dev/null; else command openssl "$@"; fi; }
     local_certificate || return 1
@@ -183,7 +248,12 @@ live() {
     local_certificate; if site_is_live; then echo "live with the old certificate"; return 1; fi
     S_ssl=none; site_is_live
 }
-t "HTTPS is ready only when nginx serves the new certificate" live
+t "a site is ready only when nginx uses its new settings and certificate" live
+config_id() {
+    local first; fresh; empty_site a.test; first=$CONFIG_ID; vhost a.test | grep -qF "return 200 \"$first\";" || return 1
+    load_site a.test; apply_site; [ "$CONFIG_ID" != "$first" ] && vhost a.test | grep -qF "return 200 \"$CONFIG_ID\";"
+}
+t "every nginx configuration has its own id" config_id
 dev_names() { no is_local_domain x.dev && MODE=local && is_local_domain x.dev; }
 t ".dev is public on a server, local on a computer" dev_names
 unreachable() { fresh; certbot() { return 1; }; cmd_new shop.com --empty --no-db --ssl; vhost shop.com | grep -q 'listen 80' && no grep -q 443 "$T/nginx/sites-available/shop.com"; }
@@ -258,6 +328,33 @@ worker_copy() {
     worker_on; db_sql() { :; }; cmd_restore "$T"/backups/shop.test_*.tar.gz --as copy.test && grep -q 'worker off copy.test' "$T/calls" && load_site copy.test && [ "$S_worker" = off ]
 }
 t "a copy never gets a worker" worker_copy
+bk_named() { bk || return 1; load_site shop.test; S_aliases="www.shop.test api.shop.test"; save_site; ssl_on > /dev/null 2>&1; S_worker=on; save_site
+    rm -f "$F"; cmd_backup shop.test && F=$(ls "$T"/backups/*.tar.gz); }
+gone() { rm -rf "$T/www/shop.test" "$T/etc/sites/shop.test" "$T/nginx/sites-available/shop.test"; }
+back_names() {
+    bk_named; gone; cmd_restore "$F" --as shop.test > "$T/x" 2>&1; cat "$T/x"; load_site shop.test
+    [ "$S_aliases/$S_ssl/$S_worker" = "www.shop.test api.shop.test/self/off" ] && vhost shop.test | grep -q 'listen 443' &&
+        grep -q 'worker shop.test on' "$T/x" && hosts_has api.shop.test && grep -q 'APP_URL=https://shop.test' "$T/www/shop.test/.env"
+}
+t "restore brings back aliases and a certificate that is still here" back_names
+back_no_cert() { bk_named; gone; rm "$T/ssl/shop.test.key"; cmd_restore "$F" --as shop.test && load_site shop.test && [ "$S_ssl$S_cert" = none ] && no grep -q 443 "$T/nginx/sites-available/shop.test"; }
+t "restore goes back to HTTP when the certificate is gone" back_no_cert
+back_taken() { bk_named; gone; empty_site api.shop.test; cmd_restore "$F" --as shop.test && load_site shop.test && [ "$S_aliases/$S_ssl" = "www.shop.test/self" ]; }
+t "restore leaves out an alias that another site uses" back_taken
+back_live() {
+    worker_stubs; bk_named; load_site shop.test; S_aliases=new.shop.test; save_site; ssl_on > /dev/null 2>&1
+    cmd_restore "$F" --as shop.test && load_site shop.test && [ "$S_aliases/$S_ssl" = "new.shop.test/self" ]
+}
+t "restoring over a site keeps its present aliases and HTTPS" back_live
+back_copy() { bk_named; cmd_restore "$F" --as copy.test && load_site copy.test && [ "$S_aliases/$S_ssl/$S_worker" = "/none/off" ]; }
+t "a copy gets no aliases, certificate or worker" back_copy
+cert_checks() {
+    fresh; reset_site a.test; S_ssl=self S_cert="$T/ssl/a.test.crt" S_key="$T/ssl/a.test.key"; local_certificate && cert_usable || return 1
+    S_aliases=other.com; if cert_usable; then echo "name not in it"; return 1; fi
+    S_aliases=''; openssl genrsa -out "$S_key" 2048 2>/dev/null; if cert_usable; then echo "wrong key"; return 1; fi
+    S_cert="$T/ssl/x;y"; no cert_usable
+}
+t "a certificate must match its key and names" cert_checks
 v3() { fresh; laravel "$T/x/shop_1_temp/shop"; rm -rf "$T/x/shop_1_temp/shop/vendor"; echo '-- v3' > "$T/x/shop_1_temp/db_dump.sql"
     tar -czf "$T/shop_1.tar.gz" -C "$T/x" shop_1_temp; cmd_restore "$T/shop_1.tar.gz" --as s.test && grep -q 'import shop -- v3' "$T/calls" && [ -f "$T/www/s.test/artisan" ]; }
 t "version 3 backups restore, database included" v3
@@ -293,6 +390,11 @@ setup_with() { # setup_with FAILING_FUNCTION
 }
 setup_db() { setup_with install_database && grep -q install_node "$T/calls" && grep -q '✗ Database (mysql)$' "$T/setup" && [ "$(conf php_version)" = 8.4 ]; }
 t "a failed database does not stop setup, and is reported" setup_db
+setup_owner() {
+    setup_with nothing_fails; rm -f "$T/etc/config"; id() { case "$1" in -u) echo 1001 ;; *) echo x ;; esac; }; SUDO_USER=alice
+    cmd_setup --env server --php 8.4 --db none --node none --no-firewall && [ "$(conf site_user)" = alice ]
+}
+t "setup records who owns the sites" setup_owner
 setup_php() { setup_with install_php && grep -q '✗ PHP 8.4$' "$T/setup" && [ -z "$(conf php_version)" ]; }
 t "a PHP version that failed is not made the default" setup_php
 db_cleanup() {
@@ -327,6 +429,25 @@ remote_run() {
     cmd_remote -p 2222 root@192.0.2.1 new "a b" --yes && cmp "$T/sent" site-manager.sh && grep -qF 'site-manager new a\ b --yes' "$T/ran"
 }
 t "remote copies itself and passes arguments on" remote_run
+remote_dry() {
+    ssh() { local last="${!#}"; echo "ssh" >> "$T/sshs"; case "$last" in *mktemp*) cat > /dev/null; echo /tmp/x ;; *) echo "$last" >> "$T/ran" ;; esac; }
+    rm -f "$T/ran" "$T/sshs"; main --dry-run remote root@192.0.2.1 list && [ ! -e "$T/sshs" ] || return 1
+    DRY=false; main remote root@192.0.2.1 new a.test --dry-run && cat "$T/ran" && no grep -q 'install ' "$T/ran" && grep -q 'bash $f new a.test --dry-run' "$T/ran" || return 1
+    rm "$T/ran"; main --yes remote root@192.0.2.1 setup && grep -q 'site-manager setup --yes' "$T/ran"
+}
+t "a remote dry run installs nothing" remote_dry
+doctor_out() { cmd_doctor > "$T/x" 2>&1; cat "$T/x"; }
+doctor_node() {
+    fresh; empty_site a.test; have() { [ "$1" != node ] && [ "$1" != npm ] && command -v "$1" > /dev/null; }
+    doctor_out; no grep -q 'Node.js is not installed$' "$T/x" || return 1
+    echo '{}' > "$T/www/a.test/package.json"; doctor_out; grep -q 'Node.js is not installed$' "$T/x"
+}
+t "doctor asks for Node.js only when a site needs it" doctor_node
+doctor_cron() {
+    fresh; empty_site a.test; svc_active() { [ "$1" != cron ]; }; doctor_out; no grep -q 'cron is stopped' "$T/x" || return 1
+    load_site a.test; S_worker=on; save_site; doctor_out; grep -q 'cron is stopped' "$T/x" && no grep -q 'worker is not running' "$T/x"
+}
+t "doctor notices that cron is stopped" doctor_cron
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

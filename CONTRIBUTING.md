@@ -30,6 +30,7 @@ Change `src/`, run the build, and commit both. Never edit `site-manager.sh` dire
 | Command | What it does |
 |---|---|
 | `./tests/run.sh` | Fast tests in a temporary folder, safe on any machine. Run before every commit |
+| `tests/container.sh ubuntu:24.04 mysql` | Runs a real setup and the smoke test in a Docker container, then removes it |
 | `tests/smoke.sh` | Creates, backs up and restores real sites. **Only for a server you can throw away** |
 
 Pull requests run both on GitHub, after a real setup on clean Debian and Ubuntu systems. Add a test for every bug you fix.

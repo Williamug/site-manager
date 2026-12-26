@@ -38,6 +38,7 @@ Security vulnerabilities should not be reported publicly to avoid potential expl
 
 - **Files:** you own a site's files and the web server can read them. It can write only to Laravel's `storage`,
   `bootstrap/cache` and `database` folders. Those folders and `.env` are closed to other users.
+- **Other administrators:** Composer, npm and Git run as the owner of the site's folder, whoever runs `sudo`.
 - **Databases:** each site can have its own database and user with a random password. Passwords are not put in
   command arguments, where other users could see them.
 - **Backups:** readable by root only. They contain `.env` and the database, so treat copies as secrets.

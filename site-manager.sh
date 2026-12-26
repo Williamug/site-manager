@@ -9,7 +9,7 @@ set -uo pipefail
 # No `set -e`: every step checks its own result, so one failure never ends the
 # program silently. Must stay bash 3.2 compatible (`remote` also runs on macOS).
 
-VERSION="4.0.1"
+VERSION="4.1.0"
 REPO="Williamug/site-manager"
 MARKER="# Managed by site-manager"
 
@@ -227,13 +227,26 @@ systemd_graphical() { [ "$(systemctl get-default 2>/dev/null)" = graphical.targe
 env_mode() { local e; e=$(conf environment); echo "${e:-$(guess_env)}"; }
 is_server() { [ "$(env_mode)" = server ]; }
 
-# The normal user who owns site files and runs composer, npm and git.
+# The normal user who owns site files and runs composer, npm and git. A site
+# keeps the owner of its folder (S_OWNER), so it does not matter who runs sudo.
+S_OWNER=''
 owner_user() {
     local u
-    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then echo "$SUDO_USER"; return; fi
+    if [ -n "$S_OWNER" ]; then echo "$S_OWNER"; return; fi
     u=$(conf site_user)
     if [ -n "$u" ] && id "$u" >/dev/null 2>&1; then echo "$u"; return; fi
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then echo "$SUDO_USER"; return; fi
     id -un
+}
+# The owner of a folder, if that is a person's account and not root or a service.
+folder_owner() {
+    local u id
+    [ -d "$1" ] || return 0
+    # shellcheck disable=SC2012  # only the owner is read
+    u=$(ls -ldL "$1" | awk '{print $3}')
+    [[ "$u" =~ ^[0-9]+$ ]] && return 0
+    id=$(id -u "$u" 2>/dev/null) || return 0
+    if [ "$id" -ge 1000 ] && [ "$id" -lt 65534 ]; then echo "$u"; fi
 }
 user_home() { getent passwd "$1" 2>/dev/null | cut -d: -f6; }
 
@@ -581,6 +594,8 @@ cmd_setup() {
             user=$REPLY
         fi
     fi
+    # Recorded, so that sites have one owner whoever runs sudo later.
+    if [ -z "$user" ] && [ "$(owner_user)" != root ]; then user=$(owner_user); fi
 
     if [ -z "$php" ]; then
         for v in $(php_available); do options+=("$v|PHP $v"); done
@@ -670,10 +685,20 @@ list_sites() {
     done | sort -u
 }
 
+# Which other site already answers to this name?
+name_taken() { # name_taken NAME SITE_TO_IGNORE -> prints the site
+    local site
+    for site in $(list_sites); do
+        [ "$site" = "$2" ] && continue
+        if ( load_site "$site"; case " $S_DOMAIN $S_aliases " in *" $1 "*) exit 0 ;; esac; exit 1 ) 2>/dev/null; then echo "$site"; return 0; fi
+    done
+    return 1
+}
+
 S_KEYS="path public type php ssl cert key aliases db db_user worker"
 reset_site() {
     S_DOMAIN=$1 S_path='' S_public='' S_type=php S_php='' S_ssl=none S_cert='' S_key=''
-    S_aliases='' S_db='' S_db_user='' S_worker=off
+    S_aliases='' S_db='' S_db_user='' S_worker=off S_OWNER=''
 }
 load_site() {
     local key value
@@ -682,12 +707,14 @@ load_site() {
     if [ ! -f "$SITES_DIR/$1" ]; then
         [ -f "$NGINX_DIR/sites-available/$1" ] || die "No site called $1 (see: site-manager list)"
         read_vhost "$1"
+        S_OWNER=$(folder_owner "$S_path")
         return
     fi
     for key in $S_KEYS; do
         value=$(kv_get "$SITES_DIR/$1" "$key")
         [ -n "$value" ] && printf -v "S_$key" '%s' "$value"
     done
+    S_OWNER=$(folder_owner "$S_path")
     return 0
 }
 save_site() {
@@ -737,6 +764,7 @@ detect_type() { # detect_type DIR -> S_type, S_public
 }
 
 # ----- nginx ----------------------------------------------------------------
+CONFIG_ID=none   # new for every configuration that apply_site writes
 render_vhost() {
     local names="$S_DOMAIN${S_aliases:+ $S_aliases}" v6=false h2_listen='' h2_line='' v
     [ -e /proc/net/if_inet6 ] && v6=true
@@ -753,6 +781,12 @@ render_vhost() {
     echo "    listen 80;"
     [ "$v6" = true ] && echo "    listen [::]:80;"
     echo "    server_name $names;"
+    # Tells apply_site, and nobody outside this machine, which version is live.
+    echo "    location = /.well-known/site-manager {"
+    echo "        if (\$remote_addr != 127.0.0.1) { return 404; }"
+    echo "        default_type text/plain;"
+    echo "        return 200 \"$CONFIG_ID\";"
+    echo "    }"
     if [ "$S_ssl" != none ]; then
         cat <<CONF
 $acme
@@ -819,18 +853,19 @@ CONF
 # A reload returns before nginx has switched over, so wait for the new site.
 wait_until_live() {
     local i
-    sleep 1
     for i in $(seq 1 20); do
-        site_is_live && return 0
         sleep 0.5
+        # The old nginx can still answer for a moment after the new one starts.
+        if site_is_live; then sleep 0.5; return 0; fi
     done
     warn "Nginx is slow to switch to the new settings; if $S_DOMAIN does not open, see /var/log/nginx/error.log"
 }
-# Until the switch, the old nginx still answers on port 80, so with HTTPS the
-# certificate itself is compared: it is also right when only that has changed.
+# Until the switch the old nginx still answers, with the old settings. With
+# HTTPS the certificate is compared too, because port 443 may be new.
 site_is_live() {
     local served
-    acme_reachable "$S_DOMAIN" --resolve "$S_DOMAIN:80:127.0.0.1" || return 1
+    served=$(curl -fsS -m 5 --resolve "$S_DOMAIN:80:127.0.0.1" "http://$S_DOMAIN/.well-known/site-manager" 2>/dev/null)
+    [ "$served" = "$CONFIG_ID" ] || return 1
     [ "$S_ssl" = none ] && return 0
     served=$(timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$S_DOMAIN" < /dev/null 2>/dev/null |
         openssl x509 -noout -fingerprint -sha256 2>/dev/null)
@@ -847,6 +882,7 @@ apply_site() {
         grep -qF "$MARKER" "$file" || warn "Replacing a config not made by this version; the old one is saved at $old"
     fi
     run mkdir -p "$NGINX_DIR/site-manager/$S_DOMAIN" "$NGINX_DIR/sites-enabled" "$ACME_DIR" || return 1
+    CONFIG_ID="$(date +%s)-$$-$RANDOM"
     render_vhost | write_file "$file" || return 1
     run ln -sfn "$file" "$link" || return 1
     [ "$DRY" = true ] && { save_site; return; }
@@ -856,6 +892,12 @@ apply_site() {
     if [ -n "$old" ]; then cp -p "$old" "$file"; else rm -f "$file" "$link"; fi
     nginx -t >/dev/null 2>&1 && svc reload nginx
     return 1
+}
+
+# The HTTP code this server gives for the loaded site's front page.
+site_status() {
+    curl -ks -o /dev/null -m 10 -w '%{http_code}' --resolve "$S_DOMAIN:80:127.0.0.1" --resolve "$S_DOMAIN:443:127.0.0.1" \
+        "$([ "$S_ssl" = none ] && echo http || echo https)://$S_DOMAIN/"
 }
 
 # ----- /etc/hosts (exact names only) ----------------------------------------
@@ -968,6 +1010,20 @@ cert_days_left() {
     end=$(openssl x509 -in "$1" -noout -enddate 2>/dev/null | cut -d= -f2)
     [ -n "$end" ] || return 1
     echo $((($(date -d "$end" +%s) - $(date +%s)) / 86400))
+}
+
+# Can nginx use this site's certificate files, for every name of the site?
+cert_usable() {
+    local name names
+    [ "$S_ssl" != none ] || return 1
+    # The paths can come from a backup, and end up in the nginx configuration.
+    [[ "$S_cert" =~ ^/[A-Za-z0-9._/-]+$ && "$S_key" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+    [ -f "$S_cert" ] && [ -f "$S_key" ] && openssl x509 -in "$S_cert" -noout -checkend 0 > /dev/null 2>&1 || return 1
+    [ "$(openssl x509 -in "$S_cert" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$S_key" -pubout 2>/dev/null)" ] || return 1
+    names=" $(openssl x509 -in "$S_cert" -noout -text | grep -o 'DNS:[^, ]*' | cut -c5- | tr '\n' ' ')"
+    for name in $S_DOMAIN $S_aliases; do
+        case "$names" in *" $name "* | *" *.${name#*.} "*) ;; *) return 1 ;; esac
+    done
 }
 
 # One local authority signs every local site, so it only has to be trusted once.
@@ -1170,7 +1226,9 @@ site_database() { # create a database and put its details in .env
 
 # Dependencies, .env, key, database, assets. Problems are reported, not fatal.
 prepare_app() {
-    local want_db=$1 env="$S_path/.env"
+    local want_db=$1 migrate=${2:-y} env="$S_path/.env"   # migrate: yes, or the default answer y or n
+    local source=${3:-} had_env=false d=n
+    [ -f "$env" ] && had_env=true
     if [ -f "$S_path/composer.json" ] && [ ! -d "$S_path/vendor" ]; then
         task "Install PHP dependencies" composer_install || warn "Fix this, then run: site-manager deploy $S_DOMAIN"
     fi
@@ -1181,18 +1239,22 @@ prepare_app() {
     if [ "$want_db" = ask ]; then
         want_db=no
         if [ "$S_type" != static ] && [ -n "$(db_server)" ]; then
-            local d=n
-            case "$(env_get "$env" DB_CONNECTION)" in mysql | mariadb) d=y ;; esac
+            # A linked project with an .env has a database already; a new one would replace it there.
+            case "$(env_get "$env" DB_CONNECTION)" in mysql | mariadb) [ "$source$had_env" = linktrue ] || d=y ;; esac
             confirm "Create a database for this site?" "$d" && want_db=yes
         fi
     fi
-    [ "$want_db" = yes ] && { site_database || warn "Continuing without a new database"; }
+    if [ "$want_db" = yes ]; then   # a new database is empty, so migrating it is safe
+        if site_database; then migrate=y; else warn "Continuing without a new database"; fi
+    fi
     if [ "$S_type" = laravel ] && [ -d "$S_path/vendor" ] && [ -f "$env" ]; then
         [ -n "$(env_get "$env" APP_KEY)" ] || task "Generate application key" artisan key:generate --force
         if [ "$(env_get "$env" DB_CONNECTION)" = sqlite ] && [ -z "$(env_get "$env" DB_DATABASE)" ] &&
-            [ ! -f "$S_path/database/database.sqlite" ]; then as_user "$S_path" touch database/database.sqlite; fi
-        if confirm "Run database migrations?" y; then
+            [ ! -f "$S_path/database/database.sqlite" ]; then as_user "$S_path" touch database/database.sqlite; [ "$migrate" = yes ] || migrate=y; fi
+        if [ "$migrate" = yes ] || confirm "Run database migrations on $(env_get "$env" DB_DATABASE | grep . || echo "its database")?" "$migrate"; then
             task "Run migrations" artisan migrate --force || warn "Check the DB_ settings in $env"
+        elif [ "$migrate" = n ]; then
+            hint "Migrations were not run, because this project's database may be in use. To run them: php artisan migrate"
         fi
         [ -e "$S_path/public/storage" ] || task "Link public storage" artisan storage:link
     fi
@@ -1229,7 +1291,7 @@ HTML
 }
 
 cmd_new() {
-    local domain="" source="" value="" folder="" php="" want_db=ask want_ssl=ask aliases="" created=false email=""
+    local domain="" source="" value="" folder="" php="" want_db=ask want_ssl=ask aliases="" created=false email="" name names="" other migrate=y
     while [ $# -gt 0 ]; do
         case "$1" in
             --laravel) source=laravel ;;
@@ -1242,6 +1304,7 @@ cmd_new() {
             --alias) aliases="${aliases:+$aliases }${2:-}"; shift ;;
             --email) email=${2:-}; shift ;;
             --db) want_db=yes ;; --no-db) want_db=no ;;
+            --migrate) migrate=yes ;;
             --ssl) want_ssl=yes ;; --no-ssl) want_ssl=no ;;
             -*) die "Unknown option for new: $1" ;;
             *) domain=$1 ;;
@@ -1256,7 +1319,14 @@ cmd_new() {
     fi
     need_domain "$domain"
     site_exists "$domain" && die "$domain already exists. Remove it first with: site-manager delete $domain"
-    for value_alias in $aliases; do need_domain "$value_alias"; done
+    if other=$(name_taken "$domain" ""); then die "$domain is already an alias of $other"; fi
+    for name in $aliases; do
+        need_domain "$name"
+        case " $domain $names " in *" $name "*) continue ;; esac   # given twice
+        if other=$(name_taken "$name" ""); then die "$name already belongs to $other"; fi
+        names="${names:+$names }$name"
+    done
+    aliases=$names
     if [ -z "$source" ]; then
         interactive || die "Say where the site comes from: --laravel, --empty, --git URL, --copy DIR or --link DIR"
         choose "Where does the site come from?" 1 "laravel|A new Laravel project" "git|A Git repository" \
@@ -1281,8 +1351,11 @@ cmd_new() {
         die "PHP $S_php is not installed. Add it with: sudo site-manager php install $S_php"
     fi
     if [ "$source" = link ]; then
-        S_path=$value
+        S_path=$value S_OWNER=$(folder_owner "$value")
         unsafe_folder "$S_path" && die "Refusing to use a system or home folder as a site: $S_path"
+        [ "$migrate" = yes ] || migrate=n
+        say "Files in $S_path will belong to $(owner_user) and the group www-data, and their permissions will be set."
+        confirm "Continue?" y || die "Nothing was changed"
     else
         folder=${folder:-$domain}
         [[ "$folder" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die "Folder must be a simple name inside $WEB_ROOT: $folder"
@@ -1317,7 +1390,7 @@ cmd_new() {
     [ "$source" = copy ] && hint "The original in $value is unchanged."
 
     task "Set permissions" fix_permissions "$S_path" || warn "Some permissions could not be set"
-    prepare_app "$want_db"
+    prepare_app "$want_db" "$migrate" "$source"
     task "Finish permissions" fix_permissions "$S_path" || warn "Some permissions could not be set"
     for value in $domain $aliases; do is_local_domain "$value" && hosts_add "$value"; done
     apply_site || die "Files are in $S_path, but Nginx could not be configured"
@@ -1412,8 +1485,21 @@ cmd_delete() {
     ok "$S_DOMAIN removed"
 }
 
+# Can the installed Composer packages run on this PHP version? Prints what is in
+# the way. Unknown (no packages, or Composer itself failed) counts as yes.
+php_supported() { # php_supported VERSION
+    local composer out args=(check-platform-reqs --no-interaction --no-ansi)
+    [ -f "$S_path/vendor/composer/installed.json" ] && have "php$1" && composer=$(command -v composer) || return 0
+    is_server && args+=(--no-dev)
+    out=$(DRY=false as_user "$S_path" "php$1" "$composer" "${args[@]}" 2>/dev/null) && return 0
+    out=$(printf '%s\n' "$out" | grep -E '(failed|missing)[[:space:]]*$' | tr -s ' ')
+    [ -n "$out" ] || return 0
+    printf '%s\n' "$out"
+    return 1
+}
+
 cmd_php() {
-    local v
+    local v old why before after
     if [ "${1:-}" = install ]; then
         v=${2:-}
         [[ "$v" =~ ^[0-9]+\.[0-9]+$ ]] || die "Usage: site-manager php install 8.4"
@@ -1431,8 +1517,28 @@ cmd_php() {
         choose "PHP version for $S_DOMAIN (now $S_php)" 1 "${options[@]}"; v=$REPLY
     fi
     [ "$DRY" = true ] || php_installed | grep -qx "$v" || die "PHP $v is not installed. Run: sudo site-manager php install $v"
+    old=$S_php
+    if [ "$v" != "$old" ] && ! why=$(php_supported "$v"); then
+        warn "Packages of $S_DOMAIN do not support PHP $v:"
+        printf '%s\n' "$why" | sed 's/^/    /' >&2
+        # If they do not support the present version either, this cannot make it worse.
+        if php_supported "$old" > /dev/null; then die "Nothing was changed; $S_DOMAIN stays on PHP $old"; fi
+    fi
+    before=$(site_status)
     S_php=$v
-    apply_site && ok "$S_DOMAIN now uses PHP $v"
+    apply_site || return 1
+    if [ "$DRY" = false ] && [ "$v" != "$old" ]; then
+        after=$(site_status)
+        case "$before/$after" in
+            [234]*/5* | [234]*/000)
+                err "$S_DOMAIN answers with HTTP $after on PHP $v; going back to PHP $old"
+                S_php=$old
+                apply_site || err "Could not go back; run: sudo site-manager php $S_DOMAIN $old"
+                hint "See why with: sudo site-manager logs $S_DOMAIN" >&2
+                return 1 ;;
+        esac
+    fi
+    ok "$S_DOMAIN now uses PHP $v"
     if [ "$S_worker" = on ]; then worker_on; fi
 }
 
@@ -1440,6 +1546,7 @@ cmd_permissions() {
     if [ -d "${1:-}" ]; then
         local dir
         dir=$(cd "$1" && pwd -P)
+        S_OWNER=$(folder_owner "$dir")
         unsafe_folder "$dir" && die "Refusing to change a system or home folder: $dir"
         task "Fix permissions in $dir" fix_permissions "$dir"; return
     fi
@@ -1706,7 +1813,7 @@ detach_database() {
 }
 
 cmd_restore() {
-    local file="" domain="" tmp key value old="" renamed=false failed=false
+    local file="" domain="" tmp key value old="" renamed=false failed=false exists=false other scheme=http
     while [ $# -gt 0 ]; do
         case "$1" in --as) domain=${2:-}; shift ;; -*) die "Unknown option for restore: $1" ;; *) file=$1 ;; esac
         shift
@@ -1729,6 +1836,7 @@ cmd_restore() {
         ask "Domain for the restored site" "$value"; domain=$REPLY
     fi
     need_domain "$domain"
+    if other=$(name_taken "$domain" "$domain"); then die "$domain is already an alias of $other"; fi
     reset_site "$domain"
     if [ -n "$B_site" ]; then
         for key in type public php db db_user; do
@@ -1737,15 +1845,29 @@ cmd_restore() {
         done
     fi
     S_path="$WEB_ROOT/$domain"
-    if site_exists "$domain"; then
-        S_path=$( load_site "$domain"; echo "$S_path" )
-        S_worker=$( load_site "$domain"; echo "$S_worker" )
+    if site_exists "$domain"; then   # its present settings are kept
+        exists=true
+        for key in path aliases ssl cert key worker; do
+            value=$( load_site "$domain"; key="S_$key"; printf '%s' "${!key}" )
+            printf -v "S_$key" '%s' "$value"
+        done
+        [ -n "$S_path" ] || die "Cannot read the present settings of $domain"
+        S_OWNER=$(folder_owner "$S_path")
     fi
     # A copy under another name must not take over the original's database.
     # Going back to the same folder is no copy, whatever the file is called.
     if [ -n "$B_site" ] && [ "$(kv_get "$B_site" path)" != "$S_path" ]; then
         case "$(basename "$file")" in "$domain"_*) ;; *) renamed=true S_db='' S_db_user='' ;; esac
     fi
+    if [ "$exists" = false ] && [ "$renamed" = false ] && [ -n "$B_site" ]; then
+        for value in $(kv_get "$B_site" aliases); do
+            valid_domain "$value" || continue
+            if other=$(name_taken "$value" "$domain"); then warn "Alias $value is left out: it now belongs to $other"
+            else S_aliases="${S_aliases:+$S_aliases }$value"; fi
+        done
+        S_ssl=$(kv_get "$B_site" ssl) S_cert=$(kv_get "$B_site" cert) S_key=$(kv_get "$B_site" key)
+    fi
+    cert_usable || S_ssl=none S_cert='' S_key=''
     php_installed | grep -qx "$S_php" || S_php=$(php_default)
 
     if [ -n "$B_files" ]; then
@@ -1782,7 +1904,7 @@ cmd_restore() {
     fi
     task "Set permissions" fix_permissions "$S_path"
     if [ -f "$S_path/package.json" ] && have npm; then task "Build front-end assets" build_assets || warn "Assets were not built"; fi
-    is_local_domain "$domain" && hosts_add "$domain"
+    for value in $domain $S_aliases; do is_local_domain "$value" && hosts_add "$value"; done
     apply_site || return 1
     set_app_url
     # A running worker still uses the replaced folder. A copy must not have one:
@@ -1791,8 +1913,14 @@ cmd_restore() {
         if [ "$renamed" = false ] && [ "$S_type" = laravel ]; then worker_on || warn "Start the worker with: sudo site-manager worker $domain on"
         else worker_off; fi
     fi
-    if [ "$failed" = true ]; then err "http://$domain has its files back, but not its database"; return 1; fi
-    ok "http://$domain is restored. For HTTPS run: sudo site-manager ssl $domain"
+    [ "$S_ssl" = none ] || scheme=https
+    if [ "$failed" = true ]; then err "$scheme://$domain has its files back, but not its database"
+    else ok "$scheme://$domain is restored${S_aliases:+, also as $S_aliases}"; fi
+    [ "$S_ssl" != none ] || hint "For HTTPS run: sudo site-manager ssl $domain"
+    if [ "$renamed" = false ] && [ "$S_worker" = off ] && [ -n "$B_site" ] && [ "$(kv_get "$B_site" worker)" = on ]; then
+        hint "It had a queue worker and scheduler. Start them with: sudo site-manager worker $domain on"
+    fi
+    [ "$failed" = false ]
 }
 
 # ---------------------------------------------------------------------------
@@ -1817,6 +1945,14 @@ open_folders() { # can other users enter Laravel's private folders?
     return 1
 }
 
+node_needed() { # does any site have front-end assets to build?
+    local name
+    for name in $(list_sites); do
+        if ( load_site "$name"; [ -f "$S_path/package.json" ] ) 2>/dev/null; then return 0; fi
+    done
+    return 1
+}
+
 cmd_doctor() {
     local v name days code used mode
     title "System"
@@ -1828,8 +1964,10 @@ cmd_doctor() {
     check_tool Nginx nginx nginx -v
     check_tool PHP php php -v
     check_tool Composer composer env COMPOSER_ALLOW_SUPERUSER=1 composer --version --no-ansi
-    check_tool Node.js node node -v
-    check_tool npm npm npm -v
+    if have node || node_needed; then
+        check_tool Node.js node node -v
+        check_tool npm npm npm -v
+    else say "Node.js is not installed, and no site needs it"; fi
     if name=$(db_server); then ok "Database: $("$name" --version 2>/dev/null | sed 's/.*Ver *//' | cut -d' ' -f1)"
     else warn "No database server (fine if you use SQLite or a remote one)"; fi
 
@@ -1863,6 +2001,10 @@ cmd_doctor() {
             runuser -u www-data -- test -w "$S_path/storage/logs" 2>/dev/null ||
                 problem "Laravel cannot write to storage" "sudo site-manager permissions $name"
         fi
+        if [ "$S_worker" = on ]; then
+            svc_active "$(worker_unit)" || problem "The queue worker is not running" "sudo site-manager worker $name on"
+            svc_active cron || problem "Scheduled jobs do not run, because cron is stopped" "sudo systemctl enable --now cron"
+        fi
         mode=$(stat -c %a "$S_path/.env" 2>/dev/null)
         case "$mode" in *[4567]) problem "Any user on this machine can read .env" "sudo site-manager permissions $name" ;; esac
         if [ "$S_type" = laravel ] && open_folders; then
@@ -1873,8 +2015,7 @@ cmd_doctor() {
             elif [ "$days" -lt 14 ]; then problem "Certificate has $days days left" "sudo site-manager ssl renew $name"
             else ok "Certificate has $days days left"; fi
         fi
-        code=$(curl -ks -o /dev/null -m 10 -w '%{http_code}' --resolve "$name:80:127.0.0.1" --resolve "$name:443:127.0.0.1" \
-            "$([ "$S_ssl" = none ] && echo http || echo https)://$name/")
+        code=$(site_status)
         case "$code" in
             2* | 3* | 401 | 403 | 404) ok "Answers with HTTP $code" ;;
             *) problem "Answers with HTTP $code" "sudo site-manager logs $name" ;;
@@ -1891,7 +2032,7 @@ cmd_doctor() {
 # remote: run site-manager on a server over SSH, from Linux, macOS or WSL
 # ---------------------------------------------------------------------------
 cmd_remote() {
-    local opts=() host="" args="" arg tmp file rc tty=-T
+    local opts=() host="" args="" arg tmp file rc tty=-T start="\$S install -m 755 \$f $BIN_PATH && \$S $BIN_PATH"
     while [ $# -gt 0 ]; do
         case "$1" in
             -p | -i) [ $# -ge 2 ] || die "$1 needs a value"; opts+=("$1" "$2"); shift 2 ;;
@@ -1902,7 +2043,11 @@ cmd_remote() {
     [[ "$host" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]] || die "Usage: site-manager remote [-p port] [-i key] user@host [command...]"
     shift
     have ssh || die "ssh is not installed"
-    for arg in "$@"; do args="$args $(printf '%q' "$arg")"; done
+    for arg in "$@"; do
+        args="$args $(printf '%q' "$arg")"
+        # A dry run must not install anything there either.
+        [ "$arg" = --dry-run ] && start="\$S bash \$f"
+    done
     if [ "$DRY" = true ]; then say "+ copy this program to $host and run: site-manager$args"; return; fi
 
     tmp=$(mktemp -d "/tmp/sm.XXXXXX") || return 1   # short path: sockets have a length limit
@@ -1915,7 +2060,7 @@ cmd_remote() {
     [[ "$file" =~ ^/[A-Za-z0-9/._-]+$ ]] || die "Unexpected answer from $host"
     ok "Copied site-manager $VERSION to $host"
     [ -t 0 ] && tty=-t
-    ssh "$tty" "${opts[@]}" "$host" "S=; [ \"\$(id -u)\" = 0 ] || S=sudo; \$S install -m 755 $file $BIN_PATH; r=\$?; rm -f $file; [ \$r = 0 ] && \$S $BIN_PATH$args"
+    ssh "$tty" "${opts[@]}" "$host" "f=$file; trap 'rm -f $file' EXIT; S=; [ \"\$(id -u)\" = 0 ] || S=sudo; $start$args"
     rc=$?
     ssh "${opts[@]}" -O exit "$host" 2>/dev/null
     return "$rc"
@@ -1955,7 +2100,7 @@ Sites
   new [domain]              Add a site, from one of:
       --laravel | --git URL | --copy DIR | --link DIR | --empty
       --php 8.4  --alias www.example.com  --folder NAME
-      --db | --no-db  --ssl | --no-ssl  --email you@example.com
+      --db | --no-db  --ssl | --no-ssl  --email you@example.com  --migrate
   list                      Show all sites
   deploy <domain>           Pull, build and migrate; goes back if it fails
   php <domain> [version]    Change a site's PHP version (php install 8.3 adds one)
@@ -2020,8 +2165,16 @@ need_root() {
 main() {
     local args=() arg cmd original=("$@")
     SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+    while true; do   # options before the command
+        case "${1:-}" in -y | --yes) YES=true ;; --dry-run) DRY=true ;; *) break ;; esac
+        shift
+    done
     # Options after `remote` belong to the other server.
-    if [ "${1:-}" = remote ]; then shift; cmd_remote "$@"; return; fi
+    if [ "${1:-}" = remote ]; then
+        shift
+        [ "$YES" = true ] && [ $# -gt 0 ] && set -- "$@" --yes
+        cmd_remote "$@"; return
+    fi
     for arg in "$@"; do
         case "$arg" in
             -y | --yes) YES=true ;;

@@ -28,10 +28,20 @@ list_sites() {
     done | sort -u
 }
 
+# Which other site already answers to this name?
+name_taken() { # name_taken NAME SITE_TO_IGNORE -> prints the site
+    local site
+    for site in $(list_sites); do
+        [ "$site" = "$2" ] && continue
+        if ( load_site "$site"; case " $S_DOMAIN $S_aliases " in *" $1 "*) exit 0 ;; esac; exit 1 ) 2>/dev/null; then echo "$site"; return 0; fi
+    done
+    return 1
+}
+
 S_KEYS="path public type php ssl cert key aliases db db_user worker"
 reset_site() {
     S_DOMAIN=$1 S_path='' S_public='' S_type=php S_php='' S_ssl=none S_cert='' S_key=''
-    S_aliases='' S_db='' S_db_user='' S_worker=off
+    S_aliases='' S_db='' S_db_user='' S_worker=off S_OWNER=''
 }
 load_site() {
     local key value
@@ -40,12 +50,14 @@ load_site() {
     if [ ! -f "$SITES_DIR/$1" ]; then
         [ -f "$NGINX_DIR/sites-available/$1" ] || die "No site called $1 (see: site-manager list)"
         read_vhost "$1"
+        S_OWNER=$(folder_owner "$S_path")
         return
     fi
     for key in $S_KEYS; do
         value=$(kv_get "$SITES_DIR/$1" "$key")
         [ -n "$value" ] && printf -v "S_$key" '%s' "$value"
     done
+    S_OWNER=$(folder_owner "$S_path")
     return 0
 }
 save_site() {
@@ -95,6 +107,7 @@ detect_type() { # detect_type DIR -> S_type, S_public
 }
 
 # ----- nginx ----------------------------------------------------------------
+CONFIG_ID=none   # new for every configuration that apply_site writes
 render_vhost() {
     local names="$S_DOMAIN${S_aliases:+ $S_aliases}" v6=false h2_listen='' h2_line='' v
     [ -e /proc/net/if_inet6 ] && v6=true
@@ -111,6 +124,12 @@ render_vhost() {
     echo "    listen 80;"
     [ "$v6" = true ] && echo "    listen [::]:80;"
     echo "    server_name $names;"
+    # Tells apply_site, and nobody outside this machine, which version is live.
+    echo "    location = /.well-known/site-manager {"
+    echo "        if (\$remote_addr != 127.0.0.1) { return 404; }"
+    echo "        default_type text/plain;"
+    echo "        return 200 \"$CONFIG_ID\";"
+    echo "    }"
     if [ "$S_ssl" != none ]; then
         cat <<CONF
 $acme
@@ -177,18 +196,19 @@ CONF
 # A reload returns before nginx has switched over, so wait for the new site.
 wait_until_live() {
     local i
-    sleep 1
     for i in $(seq 1 20); do
-        site_is_live && return 0
         sleep 0.5
+        # The old nginx can still answer for a moment after the new one starts.
+        if site_is_live; then sleep 0.5; return 0; fi
     done
     warn "Nginx is slow to switch to the new settings; if $S_DOMAIN does not open, see /var/log/nginx/error.log"
 }
-# Until the switch, the old nginx still answers on port 80, so with HTTPS the
-# certificate itself is compared: it is also right when only that has changed.
+# Until the switch the old nginx still answers, with the old settings. With
+# HTTPS the certificate is compared too, because port 443 may be new.
 site_is_live() {
     local served
-    acme_reachable "$S_DOMAIN" --resolve "$S_DOMAIN:80:127.0.0.1" || return 1
+    served=$(curl -fsS -m 5 --resolve "$S_DOMAIN:80:127.0.0.1" "http://$S_DOMAIN/.well-known/site-manager" 2>/dev/null)
+    [ "$served" = "$CONFIG_ID" ] || return 1
     [ "$S_ssl" = none ] && return 0
     served=$(timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$S_DOMAIN" < /dev/null 2>/dev/null |
         openssl x509 -noout -fingerprint -sha256 2>/dev/null)
@@ -205,6 +225,7 @@ apply_site() {
         grep -qF "$MARKER" "$file" || warn "Replacing a config not made by this version; the old one is saved at $old"
     fi
     run mkdir -p "$NGINX_DIR/site-manager/$S_DOMAIN" "$NGINX_DIR/sites-enabled" "$ACME_DIR" || return 1
+    CONFIG_ID="$(date +%s)-$$-$RANDOM"
     render_vhost | write_file "$file" || return 1
     run ln -sfn "$file" "$link" || return 1
     [ "$DRY" = true ] && { save_site; return; }
@@ -214,6 +235,12 @@ apply_site() {
     if [ -n "$old" ]; then cp -p "$old" "$file"; else rm -f "$file" "$link"; fi
     nginx -t >/dev/null 2>&1 && svc reload nginx
     return 1
+}
+
+# The HTTP code this server gives for the loaded site's front page.
+site_status() {
+    curl -ks -o /dev/null -m 10 -w '%{http_code}' --resolve "$S_DOMAIN:80:127.0.0.1" --resolve "$S_DOMAIN:443:127.0.0.1" \
+        "$([ "$S_ssl" = none ] && echo http || echo https)://$S_DOMAIN/"
 }
 
 # ----- /etc/hosts (exact names only) ----------------------------------------
