@@ -820,11 +820,21 @@ CONF
 wait_until_live() {
     local i
     sleep 1
-    for i in 1 2 3 4 5 6 7 8; do
-        acme_reachable "$S_DOMAIN" --resolve "$S_DOMAIN:80:127.0.0.1" && return 0
+    for i in $(seq 1 20); do
+        site_is_live && return 0
         sleep 0.5
     done
-    return 0
+    warn "Nginx is slow to switch to the new settings; if $S_DOMAIN does not open, see /var/log/nginx/error.log"
+}
+# Until the switch, the old nginx still answers on port 80, so with HTTPS the
+# certificate itself is compared: it is also right when only that has changed.
+site_is_live() {
+    local served
+    acme_reachable "$S_DOMAIN" --resolve "$S_DOMAIN:80:127.0.0.1" || return 1
+    [ "$S_ssl" = none ] && return 0
+    served=$(timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$S_DOMAIN" < /dev/null 2>/dev/null |
+        openssl x509 -noout -fingerprint -sha256 2>/dev/null)
+    [ -n "$served" ] && [ "$served" = "$(openssl x509 -in "$S_cert" -noout -fingerprint -sha256 2>/dev/null)" ]
 }
 
 # Write the configuration, test it, and put the old one back if nginx rejects it.

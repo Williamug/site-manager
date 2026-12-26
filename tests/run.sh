@@ -172,6 +172,18 @@ http2() { NGINX_V=1.27.1; reset_site a.test; S_ssl=self; render_vhost > "$T/v"; 
 t "newer nginx gets the new http2 setting" http2
 ssl_removed() { ssl_local && cmd_ssl off a.test && no grep -q 443 "$T/nginx/sites-available/a.test" && [ ! -e "$T/ssl/a.test.key" ]; }
 t "HTTPS can be turned off" ssl_removed
+live() {
+    fresh; reset_site a.test; S_ssl=self S_cert="$T/ssl/a.test.crt"
+    acme_reachable() { return 0; }   # the old nginx already answers on port 80
+    timeout() { shift; "$@"; }
+    openssl() { if [ "$1" = s_client ]; then cat "$T/served" 2>/dev/null; else command openssl "$@"; fi; }
+    local_certificate || return 1
+    rm -f "$T/served"; if site_is_live; then echo "live with nothing on port 443"; return 1; fi
+    cp "$S_cert" "$T/served"; site_is_live || return 1
+    local_certificate; if site_is_live; then echo "live with the old certificate"; return 1; fi
+    S_ssl=none; site_is_live
+}
+t "HTTPS is ready only when nginx serves the new certificate" live
 dev_names() { no is_local_domain x.dev && MODE=local && is_local_domain x.dev; }
 t ".dev is public on a server, local on a computer" dev_names
 unreachable() { fresh; certbot() { return 1; }; cmd_new shop.com --empty --no-db --ssl; vhost shop.com | grep -q 'listen 80' && no grep -q 443 "$T/nginx/sites-available/shop.com"; }
