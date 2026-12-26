@@ -1003,6 +1003,20 @@ cert_days_left() {
     echo $((($(date -d "$end" +%s) - $(date +%s)) / 86400))
 }
 
+# Can nginx use this site's certificate files, for every name of the site?
+cert_usable() {
+    local name names
+    [ "$S_ssl" != none ] || return 1
+    # The paths can come from a backup, and end up in the nginx configuration.
+    [[ "$S_cert" =~ ^/[A-Za-z0-9._/-]+$ && "$S_key" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+    [ -f "$S_cert" ] && [ -f "$S_key" ] && openssl x509 -in "$S_cert" -noout -checkend 0 > /dev/null 2>&1 || return 1
+    [ "$(openssl x509 -in "$S_cert" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$S_key" -pubout 2>/dev/null)" ] || return 1
+    names=" $(openssl x509 -in "$S_cert" -noout -text | grep -o 'DNS:[^, ]*' | cut -c5- | tr '\n' ' ')"
+    for name in $S_DOMAIN $S_aliases; do
+        case "$names" in *" $name "* | *" *.${name#*.} "*) ;; *) return 1 ;; esac
+    done
+}
+
 # One local authority signs every local site, so it only has to be trusted once.
 ensure_local_ca() {
     [ -f "$SSL_DIR/ca.crt" ] && [ -f "$SSL_DIR/ca.key" ] && return 0
@@ -1780,7 +1794,7 @@ detach_database() {
 }
 
 cmd_restore() {
-    local file="" domain="" tmp key value old="" renamed=false failed=false
+    local file="" domain="" tmp key value old="" renamed=false failed=false exists=false other scheme=http
     while [ $# -gt 0 ]; do
         case "$1" in --as) domain=${2:-}; shift ;; -*) die "Unknown option for restore: $1" ;; *) file=$1 ;; esac
         shift
@@ -1803,6 +1817,7 @@ cmd_restore() {
         ask "Domain for the restored site" "$value"; domain=$REPLY
     fi
     need_domain "$domain"
+    if other=$(name_taken "$domain" "$domain"); then die "$domain is already an alias of $other"; fi
     reset_site "$domain"
     if [ -n "$B_site" ]; then
         for key in type public php db db_user; do
@@ -1811,16 +1826,29 @@ cmd_restore() {
         done
     fi
     S_path="$WEB_ROOT/$domain"
-    if site_exists "$domain"; then
-        S_path=$( load_site "$domain"; echo "$S_path" )
+    if site_exists "$domain"; then   # its present settings are kept
+        exists=true
+        for key in path aliases ssl cert key worker; do
+            value=$( load_site "$domain"; key="S_$key"; printf '%s' "${!key}" )
+            printf -v "S_$key" '%s' "$value"
+        done
+        [ -n "$S_path" ] || die "Cannot read the present settings of $domain"
         S_OWNER=$(folder_owner "$S_path")
-        S_worker=$( load_site "$domain"; echo "$S_worker" )
     fi
     # A copy under another name must not take over the original's database.
     # Going back to the same folder is no copy, whatever the file is called.
     if [ -n "$B_site" ] && [ "$(kv_get "$B_site" path)" != "$S_path" ]; then
         case "$(basename "$file")" in "$domain"_*) ;; *) renamed=true S_db='' S_db_user='' ;; esac
     fi
+    if [ "$exists" = false ] && [ "$renamed" = false ] && [ -n "$B_site" ]; then
+        for value in $(kv_get "$B_site" aliases); do
+            valid_domain "$value" || continue
+            if other=$(name_taken "$value" "$domain"); then warn "Alias $value is left out: it now belongs to $other"
+            else S_aliases="${S_aliases:+$S_aliases }$value"; fi
+        done
+        S_ssl=$(kv_get "$B_site" ssl) S_cert=$(kv_get "$B_site" cert) S_key=$(kv_get "$B_site" key)
+    fi
+    cert_usable || S_ssl=none S_cert='' S_key=''
     php_installed | grep -qx "$S_php" || S_php=$(php_default)
 
     if [ -n "$B_files" ]; then
@@ -1857,7 +1885,7 @@ cmd_restore() {
     fi
     task "Set permissions" fix_permissions "$S_path"
     if [ -f "$S_path/package.json" ] && have npm; then task "Build front-end assets" build_assets || warn "Assets were not built"; fi
-    is_local_domain "$domain" && hosts_add "$domain"
+    for value in $domain $S_aliases; do is_local_domain "$value" && hosts_add "$value"; done
     apply_site || return 1
     set_app_url
     # A running worker still uses the replaced folder. A copy must not have one:
@@ -1866,8 +1894,14 @@ cmd_restore() {
         if [ "$renamed" = false ] && [ "$S_type" = laravel ]; then worker_on || warn "Start the worker with: sudo site-manager worker $domain on"
         else worker_off; fi
     fi
-    if [ "$failed" = true ]; then err "http://$domain has its files back, but not its database"; return 1; fi
-    ok "http://$domain is restored. For HTTPS run: sudo site-manager ssl $domain"
+    [ "$S_ssl" = none ] || scheme=https
+    if [ "$failed" = true ]; then err "$scheme://$domain has its files back, but not its database"
+    else ok "$scheme://$domain is restored${S_aliases:+, also as $S_aliases}"; fi
+    [ "$S_ssl" != none ] || hint "For HTTPS run: sudo site-manager ssl $domain"
+    if [ "$renamed" = false ] && [ "$S_worker" = off ] && [ -n "$B_site" ] && [ "$(kv_get "$B_site" worker)" = on ]; then
+        hint "It had a queue worker and scheduler. Start them with: sudo site-manager worker $domain on"
+    fi
+    [ "$failed" = false ]
 }
 
 # ---------------------------------------------------------------------------

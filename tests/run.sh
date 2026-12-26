@@ -307,6 +307,33 @@ worker_copy() {
     worker_on; db_sql() { :; }; cmd_restore "$T"/backups/shop.test_*.tar.gz --as copy.test && grep -q 'worker off copy.test' "$T/calls" && load_site copy.test && [ "$S_worker" = off ]
 }
 t "a copy never gets a worker" worker_copy
+bk_named() { bk || return 1; load_site shop.test; S_aliases="www.shop.test api.shop.test"; save_site; ssl_on > /dev/null 2>&1; S_worker=on; save_site
+    rm -f "$F"; cmd_backup shop.test && F=$(ls "$T"/backups/*.tar.gz); }
+gone() { rm -rf "$T/www/shop.test" "$T/etc/sites/shop.test" "$T/nginx/sites-available/shop.test"; }
+back_names() {
+    bk_named; gone; cmd_restore "$F" --as shop.test > "$T/x" 2>&1; cat "$T/x"; load_site shop.test
+    [ "$S_aliases/$S_ssl/$S_worker" = "www.shop.test api.shop.test/self/off" ] && vhost shop.test | grep -q 'listen 443' &&
+        grep -q 'worker shop.test on' "$T/x" && hosts_has api.shop.test && grep -q 'APP_URL=https://shop.test' "$T/www/shop.test/.env"
+}
+t "restore brings back aliases and a certificate that is still here" back_names
+back_no_cert() { bk_named; gone; rm "$T/ssl/shop.test.key"; cmd_restore "$F" --as shop.test && load_site shop.test && [ "$S_ssl$S_cert" = none ] && no grep -q 443 "$T/nginx/sites-available/shop.test"; }
+t "restore goes back to HTTP when the certificate is gone" back_no_cert
+back_taken() { bk_named; gone; empty_site api.shop.test; cmd_restore "$F" --as shop.test && load_site shop.test && [ "$S_aliases/$S_ssl" = "www.shop.test/self" ]; }
+t "restore leaves out an alias that another site uses" back_taken
+back_live() {
+    worker_stubs; bk_named; load_site shop.test; S_aliases=new.shop.test; save_site; ssl_on > /dev/null 2>&1
+    cmd_restore "$F" --as shop.test && load_site shop.test && [ "$S_aliases/$S_ssl" = "new.shop.test/self" ]
+}
+t "restoring over a site keeps its present aliases and HTTPS" back_live
+back_copy() { bk_named; cmd_restore "$F" --as copy.test && load_site copy.test && [ "$S_aliases/$S_ssl/$S_worker" = "/none/off" ]; }
+t "a copy gets no aliases, certificate or worker" back_copy
+cert_checks() {
+    fresh; reset_site a.test; S_ssl=self S_cert="$T/ssl/a.test.crt" S_key="$T/ssl/a.test.key"; local_certificate && cert_usable || return 1
+    S_aliases=other.com; if cert_usable; then echo "name not in it"; return 1; fi
+    S_aliases=''; openssl genrsa -out "$S_key" 2048 2>/dev/null; if cert_usable; then echo "wrong key"; return 1; fi
+    S_cert="$T/ssl/x;y"; no cert_usable
+}
+t "a certificate must match its key and names" cert_checks
 v3() { fresh; laravel "$T/x/shop_1_temp/shop"; rm -rf "$T/x/shop_1_temp/shop/vendor"; echo '-- v3' > "$T/x/shop_1_temp/db_dump.sql"
     tar -czf "$T/shop_1.tar.gz" -C "$T/x" shop_1_temp; cmd_restore "$T/shop_1.tar.gz" --as s.test && grep -q 'import shop -- v3' "$T/calls" && [ -f "$T/www/s.test/artisan" ]; }
 t "version 3 backups restore, database included" v3
