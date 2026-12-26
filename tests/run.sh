@@ -107,6 +107,20 @@ t "an existing folder is never overwritten" keeps
 linked() { fresh; laravel "$T/code/shop"; cmd_new shop.com --link "$T/code/shop" --php 8.3 --no-ssl --no-db && load_site shop.com &&
     [ "$S_type/$S_public/$S_php" = laravel/public/8.3 ] && vhost shop.com | grep -q 'php8.3-fpm.sock' && grep -q 'APP_URL=http://shop.com' "$T/code/shop/.env"; }
 t "linking a Laravel project detects it" linked
+link_migrate() {
+    artisan() { echo "artisan $*" >> "$T/calls"; }
+    fresh; laravel "$T/code/s"; YES=true; cmd_new s.test --link "$T/code/s" --no-ssl --no-db && no grep -q migrate "$T/calls" || return 1
+    fresh; laravel "$T/code/s"; cmd_new s.test --link "$T/code/s" --no-ssl --no-db --migrate && grep -q 'artisan migrate' "$T/calls" || return 1
+    fresh; laravel "$T/code/s"; cmd_new s.test --link "$T/code/s" --no-ssl --db && grep -q 'artisan migrate' "$T/calls" || return 1
+    fresh; composer() { laravel .; }; cmd_new s.test --laravel --no-ssl --no-db && grep -q 'artisan migrate' "$T/calls"
+}
+t "a linked project's own database is not migrated unasked" link_migrate
+link_env() {
+    fresh; laravel "$T/code/s"; cp "$T/code/s/.env" "$T/x"; YES=true; cmd_new s.test --link "$T/code/s" --no-ssl || return 1
+    grep -q '^DB_DATABASE=shop$' "$T/code/s/.env" && [ ! -s "$T/sql" ] || return 1
+    fresh; laravel "$T/code/s"; mv "$T/code/s/.env" "$T/code/s/.env.example"; cmd_new s.test --link "$T/code/s" --no-ssl && grep -q '^DB_DATABASE=s_test$' "$T/code/s/.env"
+}
+t "a linked project keeps its own database settings" link_env
 php_site() { fresh; laravel "$T/www/l"; mkdir -p "$T/www/l/vendor/composer"; echo '{}' > "$T/www/l/vendor/composer/installed.json"
     cmd_new l.test --link "$T/www/l" --php 8.4 --no-ssl --no-db > /dev/null; composer() { :; }; }
 php_refused() {

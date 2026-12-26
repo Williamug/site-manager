@@ -52,7 +52,9 @@ site_database() { # create a database and put its details in .env
 
 # Dependencies, .env, key, database, assets. Problems are reported, not fatal.
 prepare_app() {
-    local want_db=$1 env="$S_path/.env"
+    local want_db=$1 migrate=${2:-y} env="$S_path/.env"   # migrate: yes, or the default answer y or n
+    local source=${3:-} had_env=false d=n
+    [ -f "$env" ] && had_env=true
     if [ -f "$S_path/composer.json" ] && [ ! -d "$S_path/vendor" ]; then
         task "Install PHP dependencies" composer_install || warn "Fix this, then run: site-manager deploy $S_DOMAIN"
     fi
@@ -63,18 +65,22 @@ prepare_app() {
     if [ "$want_db" = ask ]; then
         want_db=no
         if [ "$S_type" != static ] && [ -n "$(db_server)" ]; then
-            local d=n
-            case "$(env_get "$env" DB_CONNECTION)" in mysql | mariadb) d=y ;; esac
+            # A linked project with an .env has a database already; a new one would replace it there.
+            case "$(env_get "$env" DB_CONNECTION)" in mysql | mariadb) [ "$source$had_env" = linktrue ] || d=y ;; esac
             confirm "Create a database for this site?" "$d" && want_db=yes
         fi
     fi
-    [ "$want_db" = yes ] && { site_database || warn "Continuing without a new database"; }
+    if [ "$want_db" = yes ]; then   # a new database is empty, so migrating it is safe
+        if site_database; then migrate=y; else warn "Continuing without a new database"; fi
+    fi
     if [ "$S_type" = laravel ] && [ -d "$S_path/vendor" ] && [ -f "$env" ]; then
         [ -n "$(env_get "$env" APP_KEY)" ] || task "Generate application key" artisan key:generate --force
         if [ "$(env_get "$env" DB_CONNECTION)" = sqlite ] && [ -z "$(env_get "$env" DB_DATABASE)" ] &&
-            [ ! -f "$S_path/database/database.sqlite" ]; then as_user "$S_path" touch database/database.sqlite; fi
-        if confirm "Run database migrations?" y; then
+            [ ! -f "$S_path/database/database.sqlite" ]; then as_user "$S_path" touch database/database.sqlite; [ "$migrate" = yes ] || migrate=y; fi
+        if [ "$migrate" = yes ] || confirm "Run database migrations on $(env_get "$env" DB_DATABASE | grep . || echo "its database")?" "$migrate"; then
             task "Run migrations" artisan migrate --force || warn "Check the DB_ settings in $env"
+        elif [ "$migrate" = n ]; then
+            hint "Migrations were not run, because this project's database may be in use. To run them: php artisan migrate"
         fi
         [ -e "$S_path/public/storage" ] || task "Link public storage" artisan storage:link
     fi
@@ -111,7 +117,7 @@ HTML
 }
 
 cmd_new() {
-    local domain="" source="" value="" folder="" php="" want_db=ask want_ssl=ask aliases="" created=false email="" name names="" other
+    local domain="" source="" value="" folder="" php="" want_db=ask want_ssl=ask aliases="" created=false email="" name names="" other migrate=y
     while [ $# -gt 0 ]; do
         case "$1" in
             --laravel) source=laravel ;;
@@ -124,6 +130,7 @@ cmd_new() {
             --alias) aliases="${aliases:+$aliases }${2:-}"; shift ;;
             --email) email=${2:-}; shift ;;
             --db) want_db=yes ;; --no-db) want_db=no ;;
+            --migrate) migrate=yes ;;
             --ssl) want_ssl=yes ;; --no-ssl) want_ssl=no ;;
             -*) die "Unknown option for new: $1" ;;
             *) domain=$1 ;;
@@ -172,6 +179,9 @@ cmd_new() {
     if [ "$source" = link ]; then
         S_path=$value S_OWNER=$(folder_owner "$value")
         unsafe_folder "$S_path" && die "Refusing to use a system or home folder as a site: $S_path"
+        [ "$migrate" = yes ] || migrate=n
+        say "Files in $S_path will belong to $(owner_user) and the group www-data, and their permissions will be set."
+        confirm "Continue?" y || die "Nothing was changed"
     else
         folder=${folder:-$domain}
         [[ "$folder" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die "Folder must be a simple name inside $WEB_ROOT: $folder"
@@ -206,7 +216,7 @@ cmd_new() {
     [ "$source" = copy ] && hint "The original in $value is unchanged."
 
     task "Set permissions" fix_permissions "$S_path" || warn "Some permissions could not be set"
-    prepare_app "$want_db"
+    prepare_app "$want_db" "$migrate" "$source"
     task "Finish permissions" fix_permissions "$S_path" || warn "Some permissions could not be set"
     for value in $domain $aliases; do is_local_domain "$value" && hosts_add "$value"; done
     apply_site || die "Files are in $S_path, but Nginx could not be configured"

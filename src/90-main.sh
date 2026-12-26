@@ -19,7 +19,7 @@ Sites
   new [domain]              Add a site, from one of:
       --laravel | --git URL | --copy DIR | --link DIR | --empty
       --php 8.4  --alias www.example.com  --folder NAME
-      --db | --no-db  --ssl | --no-ssl  --email you@example.com
+      --db | --no-db  --ssl | --no-ssl  --email you@example.com  --migrate
   list                      Show all sites
   deploy <domain>           Pull, build and migrate; goes back if it fails
   php <domain> [version]    Change a site's PHP version (php install 8.3 adds one)
